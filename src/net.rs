@@ -202,33 +202,6 @@ pub fn mtu(name: &str) -> io::Result<u32> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "MTU"))
 }
 
-/// The interfaces of the default routes, IPv4 and IPv6.
-pub fn default_interfaces() -> Vec<String> {
-    let mut found = Vec::new();
-    // The interface, its destination second and its mask eighth: both zero.
-    if let Ok(table) = std::fs::read_to_string("/proc/net/route") {
-        for line in table.lines().skip(1) {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            if fields.len() > 7 && fields[1] == "00000000" && fields[7] == "00000000" {
-                found.push(fields[0].to_owned());
-            }
-        }
-    }
-    // Destination and its prefix length first, the interface last.
-    if let Ok(table) = std::fs::read_to_string("/proc/net/ipv6_route") {
-        for line in table.lines() {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            if fields.len() == 10 && fields[0].bytes().all(|b| b == b'0') && fields[1] == "00" {
-                found.push(fields[9].to_owned());
-            }
-        }
-    }
-    found.retain(|name| name != "lo");
-    found.sort();
-    found.dedup();
-    found
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

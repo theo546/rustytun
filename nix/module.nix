@@ -108,7 +108,11 @@ in
       type = lib.types.listOf lib.types.str;
       default = [ ];
       example = [ "eth0" ];
-      description = "Ethernet interfaces the segments go through; those of the default routes if empty.";
+      description = ''
+        Ethernet interfaces the segments go through; if empty, those of the default
+        routes of the main routing table, IPv4 and IPv6, which must be Ethernet too.
+        Default routes of other tables, such as a VPN's by policy, do not count.
+      '';
     };
 
     keepalive = lib.mkOption {
@@ -191,12 +195,14 @@ in
         PrivateDevices = true;
         ProtectHome = true;
         ProtectProc = "invisible";
-        # AF_UNIX for nscd, through which NixOS resolves host names.
+        # AF_UNIX for nscd, through which NixOS resolves host names; AF_NETLINK for the
+        # default routes, without interfaces.
         RestrictAddressFamilies = [
           "AF_INET"
           "AF_INET6"
           "AF_UNIX"
-        ];
+        ]
+        ++ lib.optional (cfg.interfaces == [ ]) "AF_NETLINK";
         RestrictNamespaces = true;
         SystemCallArchitectures = "native";
         SystemCallFilter = [

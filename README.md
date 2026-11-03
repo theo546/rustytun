@@ -70,7 +70,7 @@ rustytun [--listen TCP:UDP]... [--remote HOST:PORT]... [options]
   --listen TCP:UDP   accept connections on TCP port TCP, for local UDP port UDP
   --remote HOST:PORT carry datagrams sent to HOST:PORT over connections to it
   --remote-file PATH as --remote, for each HOST:PORT of the lines of PATH
-  --interface NAME   interface to work on, those of the default routes if none
+  --interface NAME   interface to work on, those of the main table's default routes if none
   --keepalive SECS   silence after which clients probe their server, 5 by default
   --timeout SECS     silence after which a connection is given up, 15 by default
   --idle SECS        time without datagrams after which clients close, 180 by default

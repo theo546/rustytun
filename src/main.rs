@@ -6,6 +6,7 @@ mod log;
 mod bpf;
 mod net;
 mod packet;
+mod routes;
 mod tunnel;
 
 use std::collections::HashMap;
@@ -28,7 +29,7 @@ usage: rustytun [--listen TCP:UDP]... [--remote HOST:PORT]... [options]
   --listen TCP:UDP   accept connections on TCP port TCP, for local UDP port UDP
   --remote HOST:PORT carry datagrams sent to HOST:PORT over connections to it
   --remote-file PATH as --remote, for each HOST:PORT of the lines of PATH
-  --interface NAME   interface to work on, those of the default routes if none
+  --interface NAME   interface to work on, those of the main table's default routes if none
   --keepalive SECS   silence after which clients probe their server, 5 by default
   --timeout SECS     silence after which a connection is given up, 15 by default
   --idle SECS        time without datagrams after which clients close, 180 by default
@@ -112,12 +113,6 @@ fn parse() -> Result<Args, String> {
     }
     if config.keepalive >= config.timeout {
         return Err("--keepalive must be shorter than --timeout".into());
-    }
-    if interfaces.is_empty() {
-        interfaces = net::default_interfaces();
-        if interfaces.is_empty() {
-            return Err("no default route: give --interface".into());
-        }
     }
     Ok(Args {
         config,
@@ -354,7 +349,19 @@ fn run(args: Args) -> io::Result<()> {
     let (listen, remotes) = (args.config.listen.clone(), args.config.remotes.clone());
     let mut tunnel = Tunnel::new(system, args.config, Instant::now())?;
     let mut attached = Vec::new();
-    for name in &args.interfaces {
+    let interfaces = if args.interfaces.is_empty() {
+        let found = routes::default_interfaces()
+            .map_err(|e| io::Error::new(e.kind(), format!("default routes: {e}")))?;
+        if found.is_empty() {
+            return Err(io::Error::other(
+                "no default route in the main table: give --interface",
+            ));
+        }
+        found
+    } else {
+        args.interfaces
+    };
+    for name in &interfaces {
         attached.push(attach(name, &maps)?);
     }
     for (tcp, udp) in listen {
@@ -363,7 +370,7 @@ fn run(args: Args) -> io::Result<()> {
     for remote in remotes {
         info!("carrying datagrams to {remote}");
     }
-    info!("on {}", args.interfaces.join(", "));
+    info!("on {}", interfaces.join(", "));
 
     let mut anomalies = Anomalies {
         stats,

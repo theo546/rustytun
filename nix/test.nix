@@ -1,5 +1,6 @@
 # Boots a client behind a NAT router and a server, and runs WireGuard between them over
-# rustytun. The router tracks TCP windows, drops what it finds invalid and never picks
+# rustytun, the client on the interface of its main table's default route, not on that
+# of another table's. The router tracks TCP windows, drops what it finds invalid and never picks
 # up connections midway, as the strictest home routers do. Checks that the first
 # handshake gets through at once, that bulk traffic both ways never looks invalid,
 # and that the client connects again after the server restarts and after the router
@@ -32,11 +33,11 @@ pkgs.testers.runNixOSTest {
         address = "192.168.1.2";
         interface = "eth1";
       };
+      # Its interface is that of the main table's default route.
       services.rustytun = {
         enable = true;
         # Written by the test, root's only, as a secret would be.
         remoteFiles = [ "/run/rustytun-server" ];
-        interfaces = [ "eth1" ];
       };
     };
 
@@ -90,16 +91,13 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     start_all()
-    # Until then, the client's service fails and tries again.
-    client.wait_for_unit("multi-user.target")
-    client.succeed("umask 077; echo 192.168.2.3:1337 > /run/rustytun-server")
-    for machine in (client, server):
-        machine.wait_for_unit("rustytun.service")
     router.wait_for_unit("nftables.service")
     # Once nftables loaded conntrack, whose settings these are.
     router.succeed(
         "sysctl -w net.netfilter.nf_conntrack_tcp_be_liberal=0 net.netfilter.nf_conntrack_tcp_loose=0"
     )
+    server.wait_for_unit("rustytun.service")
+    client.wait_for_unit("multi-user.target")
 
     keys = {}
     for machine in (client, server):
@@ -119,6 +117,30 @@ pkgs.testers.runNixOSTest {
         "ip address add 10.0.0.1/24 dev wg0",
         "ip link set wg0 up",
     )
+
+    with subtest("the interfaces are those of the main table's default routes"):
+        # As on a host whose VPN bridges route through WireGuard by policy: default
+        # routes of another table, through an interface that is not Ethernet.
+        client.succeed(
+            "ip route add default dev wg0 table 242",
+            "ip -6 route add default dev wg0 table 242",
+        )
+        # The main table's through a nexthop object, which routes only name by its id
+        # without nexthop_compat_mode.
+        client.succeed(
+            "sysctl -w net.ipv4.nexthop_compat_mode=0",
+            "ip nexthop add id 41 via 192.168.1.2 dev eth1",
+            "ip route replace default nhid 41",
+        )
+        # Until then, the client's service fails and tries again.
+        client.succeed("umask 077; echo 192.168.2.3:1337 > /run/rustytun-server")
+        client.wait_until_succeeds("journalctl -u rustytun -o cat | grep -q '^on '", timeout=30)
+        client.wait_for_unit("rustytun.service")
+        # The test driver's interface, eth0, may have a default route of the main table
+        # too.
+        line = client.succeed("journalctl -u rustytun -o cat | grep '^on '").strip()
+        interfaces = line.removeprefix("on ").split(", ")
+        assert "eth1" in interfaces and "wg0" not in interfaces, line
 
     with subtest("the first handshake gets through at once"):
         # Without the datagrams kept while connecting, WireGuard would retry its
