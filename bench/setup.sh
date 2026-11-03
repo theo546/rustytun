@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Prepares two Debian VMs with three WireGuard links from client to server: alone, over
-# phantun, and over rustytun; and an iperf3 server on the server.
+# Prepares two Debian VMs with four WireGuard links from client to server: alone, over
+# phantun, over mimic, and over rustytun; and an iperf3 server on the server.
 # usage: setup.sh RUSTYTUN, a static build (see the main README's Docker build)
 # shellcheck source=bench/common.sh
 source "$(dirname "$0")/common.sh"
@@ -21,7 +21,9 @@ net.ipv4.ip_forward = 1'
 declare -A key
 for host in "$SERVER" "$CLIENT"; do
   on "$host" "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -qq -y \
-      curl iperf3 nftables python3 wireguard-tools >/dev/null
+      curl iperf3 nftables python3 wireguard-tools linux-headers-\$(uname -r) >/dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -qq -y mimic mimic-dkms >/dev/null
+    modprobe mimic
     mkdir -p $OPT && echo '$sysctls' > /etc/sysctl.d/90-rtbench.conf
     sysctl -q -p /etc/sysctl.d/90-rtbench.conf
     tc qdisc replace dev \$(ip route get 1.1.1.1 | grep -oP 'dev \K\S+') root fq_codel
@@ -42,6 +44,7 @@ on "$SERVER" "set -e
   ext=\$(ip route get 1.1.1.1 | grep -oP 'dev \K\S+')
   $(wg_link rtwg 51900 10.78.0.1); wg set rtwg peer ${key[$CLIENT]} endpoint $CLIENT:51900 allowed-ips 10.78.0.2/32
   $(wg_link rtph 51901 10.79.0.1); wg set rtph peer ${key[$CLIENT]} allowed-ips 10.79.0.2/32
+  $(wg_link rtmi 51903 10.80.0.1); wg set rtmi peer ${key[$CLIENT]} allowed-ips 10.80.0.2/32
   $(wg_link rttun 51820 10.77.0.1); wg set rttun peer ${key[$CLIENT]} allowed-ips 10.77.0.2/32
   systemd-run -q --unit rtbench-phantun $OPT/phantun_server --local 4568 \
     --remote 127.0.0.1:51901 --tun rtpts --tun-local 192.168.201.1 --tun-peer 192.168.201.2 --ipv4-only
@@ -61,6 +64,8 @@ on "$CLIENT" "set -e
   $(wg_link rtwg 51900 10.78.0.2); wg set rtwg peer ${key[$SERVER]} endpoint $SERVER:51900 allowed-ips 10.78.0.1/32
   $(wg_link rtph 51901 10.79.0.2)
   wg set rtph peer ${key[$SERVER]} endpoint 127.0.0.1:4568 allowed-ips 10.79.0.1/32 persistent-keepalive 25
+  $(wg_link rtmi 51903 10.80.0.2)
+  wg set rtmi peer ${key[$SERVER]} endpoint $SERVER:51903 allowed-ips 10.80.0.1/32 persistent-keepalive 25
   $(wg_link rttun 51820 10.77.0.2)
   wg set rttun peer ${key[$SERVER]} endpoint $SERVER:4567 allowed-ips 10.77.0.1/32 persistent-keepalive 25
   systemd-run -q --unit rtbench-phantun $OPT/phantun_client --local 127.0.0.1:4568 \
@@ -77,5 +82,7 @@ EOT"
 
 sleep 5
 for link in "${LINKS[@]}"; do
+  link_up "$link"
   echo "$link: $(on "$CLIENT" "ping -q -c 5 -i 0.3 ${VIA[$link]} | tail -1")"
+  link_down "$link"
 done

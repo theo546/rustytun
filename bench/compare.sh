@@ -33,16 +33,20 @@ t=${T:-15}
 for _ in $(seq "${ROUNDS:-2}"); do
   for link in "${LINKS[@]}"; do
     ip=${VIA[$link]}
+    link_up "$link"
     run "$link TCP up" "$ip -t $t"
     run "$link TCP down" "$ip -t $t -R"
     run "$link UDP up, 1200 B at 1 Gbit/s" "$ip -t $t -u -l 1200 -b 1000m"
     run "$link UDP down, 1200 B at 1 Gbit/s" "$ip -t $t -u -l 1200 -b 1000m -R"
+    link_down "$link"
   done
   for link in "${LINKS[@]}"; do
     ip=${VIA[$link]}
+    link_up "$link"
     run "$link TCP up, 300 Mbit/s" "$ip -t $t -b 300m"
     run "$link TCP down, 300 Mbit/s" "$ip -t $t -b 300m -R"
     run "$link UDP up, 300 B x 20000/s" "$ip -t $t -u -l 300 -b 48m"
     run "$link UDP down, 300 B x 20000/s" "$ip -t $t -u -l 300 -b 48m -R"
+    link_down "$link"
   done
 done

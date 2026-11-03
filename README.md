@@ -175,26 +175,31 @@ docker run -d --name rustytun --network host \
 ## Performance
 
 Between two Hetzner VMs with one shared vCPU each (EPYC Genoa, Debian 13, Linux
-6.12), 3 ms apart, with WireGuard (MTU 1408) alone, over phantun 0.8.1, and over
-rustytun; both hosts with 8 MB UDP buffers, BBR and `fq_codel`. `iperf3` for 15 s
-through WireGuard, two rounds, Mbit/s:
+6.12), 3 ms apart, with WireGuard (MTU 1408) alone, over phantun 0.8.1, over mimic
+0.7.0 (Debian's, with its kernel module), and over rustytun; both hosts with 8 MB UDP
+buffers, BBR and `fq_codel`. `iperf3` for 15 s through WireGuard, two rounds, Mbit/s:
 
 | Link | TCP up | TCP down | UDP up, 1200 B | UDP down, 1200 B |
 |---|---|---|---|---|
-| WireGuard alone | 624-647 | 738-761 | 485-509 | 631-634 |
-| WireGuard over phantun | 335-361 | 268-274 | 273 | 209-246 |
-| WireGuard over rustytun | 643-650 | 753-778 | 488-515 | 618-622 |
+| WireGuard alone | 657-683 | 753-754 | 488-501 | 628-631 |
+| WireGuard over phantun | 354-361 | 281-288 | 279-283 | 224-233 |
+| WireGuard over mimic | 562-582 | 665-741 | 478-485 | 600-611 |
+| WireGuard over rustytun | 654-676 | 792-798 | 512-516 | 611-626 |
 
-WireGuard's encryption fills the vCPU: rustytun adds nothing measurable to it, where
-phantun halves what gets through. At a fixed rate, the CPU each VM spends, kernel
-included, server then client:
+WireGuard's encryption fills the vCPU: rustytun adds nothing measurable to it, mimic
+keeps within about 15 %, phantun halves what gets through. At a fixed rate, the CPU
+each VM spends, kernel included, server then client:
 
-| Load | WireGuard alone | over phantun | over rustytun |
-|---|---|---|---|
-| TCP up, 300 Mbit/s | 55 %, 19 % | 92 %, 49-51 % | 55-57 %, 22-23 % |
-| TCP down, 300 Mbit/s | 40-41 %, 33-34 % | 97-98 %, 66-69 %, at 282-292 Mbit/s | 42-45 %, 34-37 % |
-| UDP up, 300 B × 20 000/s | 55-58 %, 44-51 % | 90-92 %, 75-77 % | 51-63 %, 8-56 % |
-| UDP down, 300 B × 20 000/s | 73-74 %, 35-36 % | 98 %, 45-46 % | 77 %, 34-35 % |
+| Load | WireGuard alone | over phantun | over mimic | over rustytun |
+|---|---|---|---|---|
+| TCP up, 300 Mbit/s | 57-59 %, 19-20 % | 92 %, 50 % | 59-62 %, 26 % | 55-58 %, 19-21 % |
+| TCP down, 300 Mbit/s | 43-44 %, 36 % | 97 %, 68 %, at 284-288 Mbit/s | 49-50 %, 38-40 % | 46 %, 35-37 % |
+| UDP up, 300 B × 20 000/s | 51-52 %, 20-51 % | 89-93 %, 76-79 % | 57-60 %, 34-57 % | 54-59 %, 21-42 % |
+| UDP down, 300 B × 20 000/s | 73-74 %, 33 % | 98 %, 45-49 % | 77-80 %, 35-36 % | 76-78 %, 32 % |
+
+mimic runs only during its own measurements: its XDP program, native on these virtio
+cards, turns their receive offloads off for the whole interface, which the other
+links would pay for.
 
 Recovery, a client pinging its server through WireGuard 5 times a second:
 
