@@ -392,6 +392,19 @@ impl<K: Kernel> Tunnel<K> {
             return;
         }
         let ends = segment.flags & (RST | FIN) != 0;
+        // At the sequence number next expected only, which anyone but the peer would
+        // have to guess (RFC 5961, and see `prog::WINDOW`).
+        if ends && flow.state == State::Established {
+            let next = self
+                .kernel
+                .conn(&key)
+                .ok()
+                .flatten()
+                .map(|conn| conn.rcv_nxt);
+            if next != Some(segment.seq) {
+                return debug!("{}: end out of sequence, ignored", flow.remote);
+            }
+        }
         match (flow.role, flow.state) {
             (Role::Client, State::SynSent) => {
                 if segment.has(SYN | ACK) && segment.ack == flow.isn.wrapping_add(1) {
@@ -420,12 +433,10 @@ impl<K: Kernel> Tunnel<K> {
                 if ends {
                     info!("{}: closed by the client", flow.remote);
                     self.forget(key);
-                } else if segment.flags & (SYN | ACK) == SYN {
-                    // The client starts over from the same port.
-                    self.forget(key);
-                    self.stranger(segment, udp, now);
-                } else if segment.is_bare_ack() {
-                    // Probes, and acknowledgments: both get the latest numbers back.
+                } else if segment.is_bare_ack() || segment.flags & (SYN | ACK) == SYN {
+                    // Probes, and acknowledgments: both get the latest numbers back. So
+                    // do SYNs, as TCP's challenge ACK, which a client starting over from
+                    // the same port does not take: it tries from another one.
                     self.answer(key);
                 }
             }

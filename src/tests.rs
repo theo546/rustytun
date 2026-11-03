@@ -4,7 +4,9 @@
 use std::net::{IpAddr, SocketAddr};
 
 use super::*;
-use bpf::prog::{ESTABLISHED, EVENT_FLOW, EVENT_SEGMENT, MAX_PUNTS, REMOTE, SERVER, SYN_SENT};
+use bpf::prog::{
+    ESTABLISHED, EVENT_FLOW, EVENT_SEGMENT, MAX_PUNTS, REMOTE, SERVER, SYN_SENT, WINDOW,
+};
 use tunnel::key;
 
 const NEXT: i32 = -1;
@@ -230,7 +232,7 @@ fn datagrams_become_segments_and_back() {
             assert_eq!(current().snd_nxt, end);
 
             // The segment, come back, is the datagram again, and acknowledged.
-            rig.conns.insert(&key, &conn(end, snd)).unwrap();
+            rig.conns.insert(&key, &conn(ack, snd)).unwrap();
             mirror(&mut packet);
             let replay = packet.clone();
             assert_eq!(rig.ingress.run(&mut packet).unwrap(), NEXT);
@@ -240,7 +242,7 @@ fn datagrams_become_segments_and_back() {
             assert_eq!(current().rcv_nxt, end);
             // Once acknowledged, the same segment acknowledges nothing more.
             rig.conns
-                .insert(&key, &conn(end, end.wrapping_add(5000)))
+                .insert(&key, &conn(ack, end.wrapping_add(5000)))
                 .unwrap();
             let mut packet = replay;
             assert_eq!(rig.ingress.run(&mut packet).unwrap(), NEXT);
@@ -256,6 +258,48 @@ fn datagrams_become_segments_and_back() {
     let mut packet = udp(local, peer, &payload(1500 - 28));
     assert_eq!(rig.egress.run(&mut packet).unwrap(), DROP);
     assert_eq!(rig.stat(Stat::TooBig), 1);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "system calls")]
+fn only_data_acknowledging_what_was_sent_moves_the_numbers() {
+    let Some(rig) = Rig::new() else { return };
+    rig.ports.insert(&51820u32, &SERVER).unwrap();
+    rig.ports
+        .insert(&1337u32, &prog::delivers_to(51820))
+        .unwrap();
+    let (local, peer): (SocketAddr, SocketAddr) =
+        (LOCAL_V4.parse().unwrap(), PEER_V4.parse().unwrap());
+    let key = key(51820, peer);
+    let conn = |snd, rcv| Conn {
+        state: ESTABLISHED,
+        tcp_port: 1337u16.to_be_bytes(),
+        pad: 0,
+        snd_nxt: snd,
+        rcv_nxt: rcv,
+        punts: 0,
+    };
+    // 100 bytes from 1000, acknowledging 5000, come back to this same end.
+    rig.conns.insert(&key, &conn(1000, 5000)).unwrap();
+    let datagram = udp(local, peer, &payload(100));
+    let mut segment = datagram.clone();
+    assert_eq!(rig.egress.run(&mut segment).unwrap(), NEXT);
+    mirror(&mut segment);
+    let mut expected = datagram;
+    mirror(&mut expected);
+    for (snd, rcv) in [
+        (5000, 1100),
+        (5000 + WINDOW, 1100),
+        (5001 + WINDOW, 1000),
+        (4999, 1000),
+    ] {
+        rig.conns.insert(&key, &conn(snd, 1000)).unwrap();
+        let mut packet = segment.clone();
+        assert_eq!(rig.ingress.run(&mut packet).unwrap(), NEXT);
+        assert_eq!(packet, expected, "the data arrives all the same");
+        let current: Conn = rig.conns.get(&key).unwrap().unwrap();
+        assert_eq!(current.rcv_nxt, rcv, "{snd} sent");
+    }
 }
 
 #[test]

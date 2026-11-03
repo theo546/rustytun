@@ -305,16 +305,63 @@ fn a_reset_reconnects_at_once() {
     let rst = Segment {
         src: SERVER_ADDR.parse().unwrap(),
         dst: "192.168.1.10:40001".parse().unwrap(),
-        seq: conn.rcv_nxt,
+        seq: conn.rcv_nxt.wrapping_add(1),
         ack: 0,
         flags: RST,
         len: 0,
+    };
+    // Of another sequence number, it is ignored.
+    pair.client
+        .event(EVENT_SEGMENT, &packet::build(&rst, &[]), pair.now);
+    assert_eq!(pair.client.kernel().sent, []);
+    assert_eq!(pair.client_conn(), conn);
+    let rst = Segment {
+        seq: conn.rcv_nxt,
+        ..rst
     };
     pair.client
         .event(EVENT_SEGMENT, &packet::build(&rst, &[]), pair.now);
     let sent = pair.client.kernel().take();
     assert_eq!(sent.len(), 1);
     assert_eq!((sent[0].flags, sent[0].src.port()), (SYN, 40002));
+}
+
+#[test]
+fn servers_end_connections_at_their_sequence_number_only() {
+    let mut pair = Pair::new();
+    pair.connect();
+    let conn = pair.server_conn().unwrap();
+    let from_client = |flags, seq| {
+        let segment = Segment {
+            src: "192.168.1.10:40001".parse().unwrap(),
+            dst: SERVER_ADDR.parse().unwrap(),
+            seq,
+            ack: conn.snd_nxt,
+            flags,
+            len: 0,
+        };
+        packet::build(&segment, &[])
+    };
+    for (flags, seq) in [
+        (RST, conn.rcv_nxt.wrapping_add(1)),
+        (FIN | ACK, conn.rcv_nxt.wrapping_sub(1)),
+        (SYN, 7),
+    ] {
+        pair.server
+            .event(EVENT_SEGMENT, &from_client(flags, seq), pair.now);
+    }
+    assert_eq!(pair.server_conn(), Some(conn));
+    // The SYN got the connection's numbers back, TCP's challenge ACK.
+    let sent = pair.server.kernel().take();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].is_bare_ack());
+    assert_eq!((sent[0].seq, sent[0].ack), (conn.snd_nxt, conn.rcv_nxt));
+    pair.server.event(
+        EVENT_SEGMENT,
+        &from_client(FIN | ACK, conn.rcv_nxt),
+        pair.now,
+    );
+    assert!(pair.server_conn().is_none());
 }
 
 #[test]

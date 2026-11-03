@@ -64,6 +64,10 @@ second with the resets of unknown connections. One source, an IPv4 address or an
 IPv6 /64, gets 10 of them a second and keeps 64 connections at most, so that it can
 neither starve the others of answers nor fill the 4096 connections of the table.
 
+A reset or a FIN ends a connection only at the sequence number expected next, which
+data moves only when it acknowledges what was sent, and a SYN gets a challenge ACK
+(RFC 5961): ending a connection takes guessing both its numbers, not only its ports.
+
 ## Usage
 
 ```

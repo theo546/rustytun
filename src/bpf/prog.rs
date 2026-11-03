@@ -45,6 +45,11 @@ const SND_NXT: i16 = 8;
 const RCV_NXT: i16 = 12;
 const PUNTS: i16 = 16;
 pub const MAX_PUNTS: u32 = 8;
+/// How far behind the next sequence number to send a segment's acknowledgment may be
+/// for its data to move the next one expected: 64 MiB, half a second at 1 Gbit/s.
+/// Only the peer knows what it got: anyone else, guessing, would set the number
+/// resets must have to end the connection. Further behind, data still arrives.
+pub const WINDOW: u32 = 1 << 26;
 
 /// Datagrams are dropped until then: the handshake is userspace's.
 pub const SYN_SENT: u32 = 1;
@@ -743,7 +748,13 @@ fn ingress_family(g: &mut Gen, family: Family) {
     a.load(Size::U32, R1, R6, SKB_GSO_SEGS);
     a.jump_if_imm(Cond::Gt, R1, 1, merged);
 
-    // Acknowledges up to the end of the segment, unless already further.
+    // Acknowledges up to the end of the segment, unless already further, or unless
+    // it does not acknowledge what was sent.
+    a.load(Size::U32, R1, R2, l4 + 8);
+    a.be(R1, 32);
+    a.load(Size::U32, R4, R7, SND_NXT);
+    a.sub(R4, R1);
+    a.jump32_if_imm(Cond::Gt, R4, WINDOW as i32, acked);
     a.load(Size::U32, R1, R2, l4 + 4);
     a.be(R1, 32);
     a.add(R1, R9);
