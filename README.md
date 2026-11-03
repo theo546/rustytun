@@ -59,10 +59,12 @@ for a tunnel: drivers that compute checksums by themselves from that header (Rea
 generic path.
 
 Servers answer SYNs with cookies, as a sequence number, and keep nothing until the
-handshake completes: SYN floods cost them nothing but answers, limited to 200 a
-second with the resets of unknown connections. One source, an IPv4 address or an
-IPv6 /64, gets 10 of them a second and keeps 64 connections at most, so that it can
-neither starve the others of answers nor fill the 4096 connections of the table.
+handshake completes: SYN floods cost them nothing but answers, limited to 10,000 a
+second with the resets of unknown connections, which forged SYNs must outnumber to
+leave real ones unanswered. One source, an IPv4 address or an IPv6 /64, gets 10 of
+them a second, all that a forged one sends its victim, and keeps 64 connections at
+most: it can neither starve the others of answers nor fill the 4096 connections of
+the table.
 
 A reset or a FIN ends a connection only at the sequence number expected next, which
 data moves only when it acknowledges what was sent, and a SYN gets a challenge ACK

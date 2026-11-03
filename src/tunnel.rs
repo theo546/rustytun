@@ -52,8 +52,10 @@ pub struct Config {
 /// SYNs of an attempt, a second apart, before the next attempt from another port.
 const SYN_INTERVAL: Duration = Duration::from_secs(1);
 const SYN_TRIES: u32 = 4;
-/// Answers to segments of no connection, per second: SYN-ACKs and resets.
-const ANSWERS: f64 = 200.0;
+/// Answers to segments of no connection, per second: SYN-ACKs and resets. As each
+/// source gets few, this only bounds the work and the sources kept: the higher, the
+/// more forged SYNs it takes to leave real ones unanswered.
+const ANSWERS: f64 = 10_000.0;
 /// Of those, the answers per second to one source, see [`source_of`], and the
 /// connections it keeps: a host needs one answer per SYN, a second apart, and one
 /// connection per WireGuard interface, two while it reconnects.

@@ -486,7 +486,7 @@ fn handshake(pair: &mut Pair, src: &str) -> u8 {
 #[test]
 fn answers_to_strangers_are_limited() {
     let mut pair = Pair::new();
-    for host in 0..1000 {
+    for host in 0..ANSWERS as u32 + 1000 {
         let syn = to_server(&format!("198.18.{}.{}:1000", host >> 8, host & 255), SYN);
         pair.server
             .event(EVENT_SEGMENT, &packet::build(&syn, &[]), pair.now);
@@ -494,11 +494,10 @@ fn answers_to_strangers_are_limited() {
     assert_eq!(pair.server.kernel().take().len(), ANSWERS as usize);
     // The sources not answered are not kept either.
     assert_eq!(pair.server.sources.len(), ANSWERS as usize);
-    // A tenth of a second brings 20 more, here to two sources.
-    pair.now += Duration::from_millis(100);
+    // A thousandth of a second brings 10 more, here to one source.
+    pair.now += Duration::from_millis(1);
     assert_eq!(syns(&mut pair, "192.0.2.2"), SOURCE_ANSWERS as usize);
-    assert_eq!(syns(&mut pair, "192.0.2.3"), SOURCE_ANSWERS as usize);
-    assert_eq!(syns(&mut pair, "192.0.2.4"), 0);
+    assert_eq!(syns(&mut pair, "192.0.2.3"), 0);
 }
 
 #[test]
