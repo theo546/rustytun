@@ -69,6 +69,7 @@ rustytun [--listen TCP:UDP]... [--remote HOST:PORT]... [options]
 
   --listen TCP:UDP   accept connections on TCP port TCP, for local UDP port UDP
   --remote HOST:PORT carry datagrams sent to HOST:PORT over connections to it
+  --remote-file PATH as --remote, for each HOST:PORT of the lines of PATH
   --interface NAME   interface to work on, those of the default routes if none
   --keepalive SECS   silence after which clients probe their server, 5 by default
   --timeout SECS     silence after which a connection is given up, 15 by default
@@ -156,9 +157,12 @@ grew say why.
 }
 ```
 
-A client sets `remotes = [ "203.0.113.7:1337" ];` instead. The module runs the daemon
-with a dynamic user, the capabilities above and a system call filter, and restarts it
-a second after it stops. `openFirewall` opens the UDP ports of `listen`.
+A client sets `remotes = [ "203.0.113.7:1337" ];` instead, or `remoteFiles` to keep
+the addresses out of the Nix store: files of `host:port` lines, such as secrets,
+loaded as credentials. The module runs the daemon with a dynamic user, the
+capabilities above and a system call filter, and restarts it a second after it stops,
+for as long as it takes: until a route, an interface or a remote file is there.
+`openFirewall` opens the UDP ports of `listen`.
 
 ### Docker
 

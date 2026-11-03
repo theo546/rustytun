@@ -16,6 +16,12 @@ let
       "--remote"
       remote
     ]) cfg.remotes
+    ++ lib.concatLists (
+      lib.imap0 (i: _: [
+        "--remote-file"
+        "%d/remote-${toString i}"
+      ]) cfg.remoteFiles
+    )
     ++ lib.concatMap (name: [
       "--interface"
       name
@@ -86,6 +92,18 @@ in
       '';
     };
 
+    remoteFiles = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "/run/agenix/rustytun-server" ];
+      description = ''
+        As a client: more servers, one `host:port` per line of each file, read at
+        start: for addresses kept out of the Nix store, such as in secrets. The files
+        are loaded as credentials, so they may be readable by root only; until they
+        all exist, the service tries again every second.
+      '';
+    };
+
     interfaces = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -135,8 +153,8 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = cfg.listen != [ ] || cfg.remotes != [ ];
-        message = "services.rustytun: set listen, remotes, or both.";
+        assertion = cfg.listen != [ ] || cfg.remotes != [ ] || cfg.remoteFiles != [ ];
+        message = "services.rustytun: set listen, remotes or remoteFiles.";
       }
       {
         assertion = cfg.keepalive < cfg.timeout;
@@ -154,8 +172,12 @@ in
       # The default routes tell the interfaces, unless given.
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
+      # Waiting for a route, an interface or a remote file can take more than the
+      # five quick tries systemd allows by default.
+      startLimitIntervalSec = 0;
       serviceConfig = {
         ExecStart = "${lib.getExe cfg.package} ${lib.escapeShellArgs args}";
+        LoadCredential = lib.imap0 (i: file: "remote-${toString i}:${file}") cfg.remoteFiles;
         Restart = "always";
         RestartSec = 1;
 

@@ -27,6 +27,7 @@ usage: rustytun [--listen TCP:UDP]... [--remote HOST:PORT]... [options]
 
   --listen TCP:UDP   accept connections on TCP port TCP, for local UDP port UDP
   --remote HOST:PORT carry datagrams sent to HOST:PORT over connections to it
+  --remote-file PATH as --remote, for each HOST:PORT of the lines of PATH
   --interface NAME   interface to work on, those of the default routes if none
   --keepalive SECS   silence after which clients probe their server, 5 by default
   --timeout SECS     silence after which a connection is given up, 15 by default
@@ -84,12 +85,14 @@ fn parse() -> Result<Args, String> {
                 };
                 config.listen.push((tcp, udp));
             }
-            "--remote" => {
-                let addrs: Vec<SocketAddr> = (value.as_str())
-                    .to_socket_addrs()
-                    .map_err(|e| format!("{value}: {e}"))?
-                    .collect();
-                config.remotes.extend(addrs);
+            "--remote" => config.remotes.extend(resolve(&value)?),
+            "--remote-file" => {
+                let text = std::fs::read_to_string(&value).map_err(|e| format!("{value}: {e}"))?;
+                for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                    config
+                        .remotes
+                        .extend(resolve(line).map_err(|e| format!("{value}: {e}"))?);
+                }
             }
             "--interface" => interfaces.push(value),
             "--keepalive" => config.keepalive = secs(&value)?,
@@ -100,7 +103,7 @@ fn parse() -> Result<Args, String> {
         }
     }
     if config.listen.is_empty() && config.remotes.is_empty() {
-        return Err("nothing to do: give --listen or --remote".into());
+        return Err("nothing to do: give --listen or remotes".into());
     }
     let mut tcp: Vec<u16> = config.listen.iter().map(|&(tcp, _)| tcp).collect();
     tcp.sort_unstable();
@@ -121,6 +124,13 @@ fn parse() -> Result<Args, String> {
         interfaces,
         mark,
     })
+}
+
+fn resolve(remote: &str) -> Result<Vec<SocketAddr>, String> {
+    remote
+        .to_socket_addrs()
+        .map(Iterator::collect)
+        .map_err(|e| format!("{remote}: {e}"))
 }
 
 /// The maps, and what else connections need from the system.

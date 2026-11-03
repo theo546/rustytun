@@ -34,7 +34,8 @@ pkgs.testers.runNixOSTest {
       };
       services.rustytun = {
         enable = true;
-        remotes = [ "192.168.2.3:1337" ];
+        # Written by the test, root's only, as a secret would be.
+        remoteFiles = [ "/run/rustytun-server" ];
         interfaces = [ "eth1" ];
       };
     };
@@ -89,6 +90,9 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     start_all()
+    # Until then, the client's service fails and tries again.
+    client.wait_for_unit("multi-user.target")
+    client.succeed("umask 077; echo 192.168.2.3:1337 > /run/rustytun-server")
     for machine in (client, server):
         machine.wait_for_unit("rustytun.service")
     router.wait_for_unit("nftables.service")
