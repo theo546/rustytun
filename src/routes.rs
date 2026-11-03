@@ -212,16 +212,18 @@ impl Netlink {
     }
 }
 
-fn name(index: u32) -> Option<String> {
+/// The name of interface `index`, which musl asks through an AF_UNIX socket.
+fn name(index: u32) -> io::Result<String> {
     let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
     // SAFETY: `buf` holds IF_NAMESIZE bytes, as the call needs.
     let name = unsafe { libc::if_indextoname(index, buf.as_mut_ptr()) };
     if name.is_null() {
-        return None;
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(e.kind(), format!("interface {index}: {e}")));
     }
     // SAFETY: if_indextoname wrote a C string into `buf`.
     let name = unsafe { CStr::from_ptr(buf.as_ptr()) };
-    Some(name.to_string_lossy().into_owned())
+    Ok(name.to_string_lossy().into_owned())
 }
 
 /// The interfaces of the main table's default routes, IPv4 and IPv6, but `lo`.
@@ -247,7 +249,10 @@ pub fn default_interfaces() -> io::Result<Vec<String>> {
             indexes.extend(resolve(id, &nexthops, 0));
         }
     }
-    let mut names: Vec<String> = indexes.into_iter().filter_map(name).collect();
+    let mut names = indexes
+        .into_iter()
+        .map(name)
+        .collect::<io::Result<Vec<_>>>()?;
     names.retain(|name| name != "lo");
     names.sort();
     names.dedup();
