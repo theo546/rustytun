@@ -1,0 +1,343 @@
+//! The programs, run by the kernel on packets made up here. Loading them takes
+//! `CAP_BPF` and `CAP_NET_ADMIN`: without, these tests say so and pass.
+
+use std::net::{IpAddr, SocketAddr};
+
+use super::*;
+use bpf::prog::{ESTABLISHED, EVENT_FLOW, EVENT_SEGMENT, MAX_PUNTS, REMOTE, SERVER, SYN_SENT};
+use tunnel::key;
+
+const NEXT: i32 = -1;
+const DROP: i32 = 2;
+
+struct Rig {
+    ports: Map,
+    conns: Map,
+    remotes: Map,
+    events: RingBuf,
+    stats: Map,
+    egress: Program,
+    ingress: Program,
+}
+
+impl Rig {
+    fn new() -> Option<Self> {
+        let ports = match Map::array::<u32>("rt_ports", 1 << 16) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                eprintln!("not allowed to load programs here");
+                return None;
+            }
+            ports => ports.unwrap(),
+        };
+        let conns = Map::hash::<Key, Conn>("rt_conns", 16).unwrap();
+        let remotes = Map::hash::<Key, u8>("rt_remotes", 16).unwrap();
+        let events = RingBuf::new("rt_events", 1 << 16).unwrap();
+        let stats = Map::counters("rt_stats", prog::STATS).unwrap();
+        let maps = prog::Maps {
+            ports: ports.fd(),
+            conns: conns.fd(),
+            remotes: remotes.fd(),
+            events: events.fd(),
+            stats: stats.fd(),
+        };
+        let egress = Program::load("rt_egress", &prog::egress(&maps, 1500))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let ingress =
+            Program::load("rt_ingress", &prog::ingress(&maps)).unwrap_or_else(|e| panic!("{e}"));
+        Some(Self {
+            ports,
+            conns,
+            remotes,
+            events,
+            stats,
+            egress,
+            ingress,
+        })
+    }
+
+    fn events(&self) -> Vec<(u32, Vec<u8>)> {
+        let mut found = Vec::new();
+        self.events.drain(|record| {
+            let kind = u32::from_ne_bytes(record[..4].try_into().unwrap());
+            let len = u32::from_ne_bytes(record[4..8].try_into().unwrap()) as usize;
+            found.push((kind, record[8..8 + len].to_vec()));
+        });
+        found
+    }
+
+    fn stat(&self, stat: Stat) -> u64 {
+        self.stats
+            .counter(stat as u32, bpf::possible_cpus().unwrap())
+            .unwrap()
+    }
+}
+
+fn sum(mut acc: u64, bytes: &[u8]) -> u64 {
+    for (i, byte) in bytes.iter().enumerate() {
+        acc += u64::from(*byte) << if i % 2 == 0 { 8 } else { 0 };
+    }
+    acc
+}
+
+fn fold(mut acc: u64) -> u16 {
+    while acc > 0xffff {
+        acc = (acc & 0xffff) + (acc >> 16);
+    }
+    acc as u16
+}
+
+fn octets(ip: IpAddr) -> Vec<u8> {
+    match ip {
+        IpAddr::V4(ip) => ip.octets().to_vec(),
+        IpAddr::V6(ip) => ip.octets().to_vec(),
+    }
+}
+
+/// The one's complement sum of the pseudo-header and the transport header and data.
+fn l4_sum(src: IpAddr, dst: IpAddr, protocol: u8, l4: &[u8]) -> u16 {
+    let acc = sum(sum(0, &octets(src)), &octets(dst)) + u64::from(protocol) + l4.len() as u64;
+    fold(sum(acc, l4))
+}
+
+/// An Ethernet frame of IP carrying `protocol`'s `l4`, its checksum filled in at
+/// `check` (in `l4`) unless `None`.
+fn frame(src: IpAddr, dst: IpAddr, protocol: u8, mut l4: Vec<u8>, check: Option<usize>) -> Vec<u8> {
+    if let Some(at) = check {
+        l4[at..at + 2].fill(0);
+        let mut value = !l4_sum(src, dst, protocol, &l4);
+        if protocol == 17 && value == 0 {
+            value = 0xffff;
+        }
+        l4[at..at + 2].copy_from_slice(&value.to_be_bytes());
+    }
+    let mut packet = vec![2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2];
+    if let (IpAddr::V4(s), IpAddr::V4(d)) = (src, dst) {
+        packet.extend([0x08, 0x00, 0x45, 0]);
+        packet.extend((20 + l4.len() as u16).to_be_bytes());
+        packet.extend([0x12, 0x34, 0x40, 0, 61, protocol, 0, 0]);
+        packet.extend(s.octets());
+        packet.extend(d.octets());
+        let check = !fold(sum(0, &packet[14..34]));
+        packet[24..26].copy_from_slice(&check.to_be_bytes());
+    } else {
+        packet.extend([0x86, 0xdd, 0x60, 0, 0, 0]);
+        packet.extend((l4.len() as u16).to_be_bytes());
+        packet.extend([protocol, 61]);
+        packet.extend(octets(src));
+        packet.extend(octets(dst));
+    }
+    packet.extend(l4);
+    packet
+}
+
+fn udp(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let mut l4 = Vec::new();
+    l4.extend(src.port().to_be_bytes());
+    l4.extend(dst.port().to_be_bytes());
+    l4.extend((8 + payload.len() as u16).to_be_bytes());
+    l4.extend([0, 0]);
+    l4.extend(payload);
+    frame(src.ip(), dst.ip(), 17, l4, Some(6))
+}
+
+/// The IP header's length, and its addresses.
+fn ip(packet: &[u8]) -> (usize, IpAddr, IpAddr) {
+    let ip = &packet[14..];
+    if ip[0] >> 4 == 4 {
+        assert_eq!(!fold(sum(0, &ip[..20])), 0, "IPv4 header checksum");
+        let src: [u8; 4] = ip[12..16].try_into().unwrap();
+        let dst: [u8; 4] = ip[16..20].try_into().unwrap();
+        assert_eq!(usize::from(u16::from_be_bytes([ip[2], ip[3]])), ip.len());
+        (20, src.into(), dst.into())
+    } else {
+        let src: [u8; 16] = ip[8..24].try_into().unwrap();
+        let dst: [u8; 16] = ip[24..40].try_into().unwrap();
+        assert_eq!(
+            usize::from(u16::from_be_bytes([ip[4], ip[5]])) + 40,
+            ip.len()
+        );
+        (40, src.into(), dst.into())
+    }
+}
+
+/// Swaps addresses and ports, which keeps every checksum right: as if the packet had
+/// come back from the other end.
+fn mirror(packet: &mut [u8]) {
+    let (header, ..) = ip(packet);
+    let half = if header == 20 { 4 } else { 16 };
+    let at = 14 + header - 2 * half;
+    let (src, dst) = packet[at..at + 2 * half].split_at_mut(half);
+    src.swap_with_slice(dst);
+    let (sport, dport) = packet[14 + header..14 + header + 4].split_at_mut(2);
+    sport.swap_with_slice(dport);
+}
+
+fn payload(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 7 + len) as u8).collect()
+}
+
+const LOCAL_V4: &str = "192.0.2.1:51820";
+const PEER_V4: &str = "198.51.100.7:40001";
+const LOCAL_V6: &str = "[2001:db8::1]:51820";
+const PEER_V6: &str = "[2001:db8::7]:40001";
+
+#[test]
+#[cfg_attr(miri, ignore = "system calls")]
+fn datagrams_become_segments_and_back() {
+    let Some(rig) = Rig::new() else { return };
+    rig.ports.insert(&51820u32, &SERVER).unwrap();
+    rig.ports
+        .insert(&1337u32, &prog::delivers_to(51820))
+        .unwrap();
+    for (local, peer) in [(LOCAL_V4, PEER_V4), (LOCAL_V6, PEER_V6)] {
+        let (local, peer): (SocketAddr, SocketAddr) =
+            (local.parse().unwrap(), peer.parse().unwrap());
+        let key = key(51820, peer);
+        // The segments come back to this same end: what it sends is what it expects.
+        // The numbers wrap around during the test.
+        let (mut snd, ack) = (0xffff_ff00u32, 0x1234_5678);
+        let conn = |snd, rcv| Conn {
+            state: ESTABLISHED,
+            tcp_port: 1337u16.to_be_bytes(),
+            pad: 0,
+            snd_nxt: snd,
+            rcv_nxt: rcv,
+            punts: 0,
+        };
+        let current = || rig.conns.get::<_, Conn>(&key).unwrap().unwrap();
+        for len in [1, 2, 3, 100, 1271, 1400] {
+            rig.conns.insert(&key, &conn(snd, ack)).unwrap();
+            let data = payload(len);
+            let datagram = udp(local, peer, &data);
+            let mut packet = datagram.clone();
+            assert_eq!(rig.egress.run(&mut packet).unwrap(), NEXT);
+            assert_eq!(packet.len(), datagram.len() + 12);
+            let (header, src, dst) = ip(&packet);
+            assert_eq!((src, dst), (local.ip(), peer.ip()));
+            assert_eq!(packet[14 + if header == 20 { 9 } else { 6 }], 6);
+            let tcp = &packet[14 + header..];
+            assert_eq!(&tcp[..4], &[0x05, 0x39, 0x9c, 0x41], "ports 1337 to 40001");
+            assert_eq!(u32::from_be_bytes(tcp[4..8].try_into().unwrap()), snd);
+            assert_eq!(u32::from_be_bytes(tcp[8..12].try_into().unwrap()), ack);
+            assert_eq!(&tcp[12..16], &[0x50, 0x18, 0xff, 0xff]);
+            assert_eq!(&tcp[20..], &data[..]);
+            assert_eq!(
+                l4_sum(src, dst, 6, tcp),
+                0xffff,
+                "TCP checksum, {len} bytes"
+            );
+            let end = snd.wrapping_add(len as u32);
+            assert_eq!(current().snd_nxt, end);
+
+            // The segment, come back, is the datagram again, and acknowledged.
+            rig.conns.insert(&key, &conn(end, snd)).unwrap();
+            mirror(&mut packet);
+            let replay = packet.clone();
+            assert_eq!(rig.ingress.run(&mut packet).unwrap(), NEXT);
+            let mut expected = datagram.clone();
+            mirror(&mut expected);
+            assert_eq!(packet, expected, "{len} bytes");
+            assert_eq!(current().rcv_nxt, end);
+            // Once acknowledged, the same segment acknowledges nothing more.
+            rig.conns
+                .insert(&key, &conn(end, end.wrapping_add(5000)))
+                .unwrap();
+            let mut packet = replay;
+            assert_eq!(rig.ingress.run(&mut packet).unwrap(), NEXT);
+            assert_eq!(current().rcv_nxt, end.wrapping_add(5000));
+            snd = end;
+        }
+    }
+    assert_eq!(rig.events(), []);
+    assert_eq!(rig.stat(Stat::Sent), 12);
+    assert_eq!(rig.stat(Stat::Received), 24);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "system calls")]
+fn other_traffic_goes_through_untouched() {
+    let Some(rig) = Rig::new() else { return };
+    rig.ports.insert(&51820u32, &SERVER).unwrap();
+    let (local, peer): (SocketAddr, SocketAddr) =
+        (LOCAL_V4.parse().unwrap(), PEER_V4.parse().unwrap());
+    let other: SocketAddr = "192.0.2.1:53".parse().unwrap();
+    for datagram in [
+        udp(other, peer, b"dns"),
+        udp(local, peer, b"no connection yet"),
+    ] {
+        let mut packet = datagram.clone();
+        assert_eq!(rig.egress.run(&mut packet).unwrap(), NEXT);
+        assert_eq!(packet, datagram);
+    }
+    let mut l4 = vec![
+        0x9c, 0x41, 0x00, 0x16, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x10, 0xff, 0xff, 0, 0, 0, 0,
+    ];
+    l4.extend(b"ssh");
+    let segment = frame(peer.ip(), local.ip(), 6, l4, Some(16));
+    let mut packet = segment.clone();
+    assert_eq!(rig.ingress.run(&mut packet).unwrap(), NEXT);
+    assert_eq!(packet, segment);
+    assert_eq!(rig.events(), []);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "system calls")]
+fn what_is_not_data_goes_to_userspace() {
+    let Some(rig) = Rig::new() else { return };
+    let (local, peer): (SocketAddr, SocketAddr) =
+        (LOCAL_V4.parse().unwrap(), PEER_V4.parse().unwrap());
+    // A client: datagrams to the remote open a connection.
+    rig.ports.insert(&40001u32, &REMOTE).unwrap();
+    rig.remotes.insert(&key(0, peer), &1u8).unwrap();
+    let mut packet = udp(local, peer, b"handshake initiation");
+    assert_eq!(rig.egress.run(&mut packet).unwrap(), DROP);
+    let events = rig.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0, EVENT_FLOW);
+    let initiation = &b"handshake initiation"[..];
+    assert_eq!(
+        packet::udp(&events[0].1),
+        Some((local, peer, Some(initiation)))
+    );
+
+    // Until established, its first datagrams go to userspace, which sends them once
+    // it is; the others are dropped.
+    let conn = Conn {
+        state: SYN_SENT,
+        tcp_port: 50000u16.to_be_bytes(),
+        pad: 0,
+        snd_nxt: 1,
+        rcv_nxt: 0,
+        punts: 0,
+    };
+    rig.conns.insert(&key(51820, peer), &conn).unwrap();
+    for _ in 0..10 {
+        let mut packet = udp(local, peer, b"data");
+        assert_eq!(rig.egress.run(&mut packet).unwrap(), DROP);
+    }
+    let events = rig.events();
+    assert_eq!(events.len(), MAX_PUNTS as usize);
+    let data = &b"data"[..];
+    assert_eq!(packet::udp(&events[7].1), Some((local, peer, Some(data))));
+    assert_eq!(rig.stat(Stat::NotEstablished), 2);
+
+    // Its SYN-ACK goes to userspace, and not to the kernel's TCP.
+    rig.ports
+        .insert(&50000u32, &prog::delivers_to(51820))
+        .unwrap();
+    let synack = packet::Segment {
+        src: peer,
+        dst: SocketAddr::new(local.ip(), 50000),
+        seq: 7,
+        ack: 2,
+        flags: packet::SYN | packet::ACK,
+        len: 0,
+    };
+    let mut packet = vec![2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 0x08, 0x00];
+    packet.extend(packet::build(&synack, &[]));
+    assert_eq!(rig.ingress.run(&mut packet).unwrap(), DROP);
+    let events = rig.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0, EVENT_SEGMENT);
+    assert_eq!(packet::tcp(&events[0].1), Some(synack));
+}

@@ -1,0 +1,28 @@
+[package]
+name = "rustytun"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "UDP over fake TCP, rewritten in the kernel by eBPF: phantun's job without a userspace hop"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+libc = "0.2.191"
+
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = true
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+# Conversions between libc integer types are everywhere, their signedness varies
+# between glibc and musl, and the kernel checks the values.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+# Takes product names such as WireGuard for code.
+doc_markdown = "allow"

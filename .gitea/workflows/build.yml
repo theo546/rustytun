@@ -1,0 +1,56 @@
+name: Build ${{ github.repository }} image
+run-name: ${{ gitea.actor }} - ${{ github.repository }}
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  Verify:
+    runs-on: builder
+    steps:
+      - name: Checkout
+        uses: https://${{ vars.REGISTRY_URL }}/external/checkout@${{ vars.CHECKOUT_MODULE_VERSION }}
+
+      - name: Format, lint and test
+        run: docker build --network host --target check .
+
+  Build-and-push-Docker-image:
+    needs: Verify
+    runs-on: builder
+    steps:
+      - name: Checkout
+        uses: https://${{ vars.REGISTRY_URL }}/external/checkout@${{ vars.CHECKOUT_MODULE_VERSION }}
+
+      - name: Set up Docker Buildx
+        uses: https://${{ vars.REGISTRY_URL }}/external/setup-buildx-action@${{ vars.SETUP_BUILDX_ACTION_MODULE_VERSION }}
+        with:
+          driver: docker
+
+      - name: Login to Registry
+        uses: https://${{ vars.REGISTRY_URL }}/external/login-action@${{ vars.LOGIN_ACTION_MODULE }}
+        with:
+          registry: ${{ vars.REGISTRY_URL }}
+          username: ${{ secrets.REGISTRY_USER }}
+          password: ${{ secrets.REGISTRY_TOKEN }}
+
+      - name: Get current date
+        id: date
+        run: echo "DATE=$(date +'%d-%m-%Y-%H-%M')" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push rustytun
+        uses: https://${{ vars.REGISTRY_URL }}/external/build-push-action@${{ vars.BUILD_PUSH_ACTION_MODULE_VERSION }}
+        env:
+          # Keeps the action from uploading its build record, which Gitea rejects.
+          ACTIONS_RUNTIME_TOKEN: ""
+        with:
+          context: .
+          network: host
+          push: true
+          tags: |
+            ${{ vars.REGISTRY_URL }}/${{ github.repository }}:latest
+            ${{ vars.REGISTRY_URL }}/${{ github.repository }}:${{ steps.date.outputs.DATE }}
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}

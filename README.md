@@ -1,0 +1,239 @@
+# rustytun
+
+UDP over fake TCP connections, for links where UDP fares badly, as
+[phantun](https://github.com/dndx/phantun) does, but the packets never leave the
+kernel: eBPF programs rewrite datagrams into TCP segments as they leave the host, and
+segments back into datagrams as they arrive, before the network stack sees them.
+WireGuard over rustytun runs as fast as WireGuard alone.
+
+```
+WireGuard ── UDP ──► [egress: UDP → TCP] ══ fake TCP ══ NAT ══► [ingress: TCP → UDP] ── UDP ──► WireGuard
+   client                                                                                server
+```
+
+- IPv4 and IPv6, any number of servers and clients; one daemon per host serves both
+  roles.
+- Connections look like TCP to the middleboxes on the way: three-way handshake,
+  sequence and acknowledgment numbers that track what was sent, window scaling, valid
+  checksums. Home routers that track TCP windows and drop what they find invalid let
+  them through.
+- Keepalives: a client probes a silent server, and connects again from a new port when
+  it stays silent, when it resets the connection, or when it restarts. Servers forget
+  silent clients.
+- Datagrams sent while a connection opens are sent once it is open: WireGuard's
+  handshake does not wait for its own retry.
+- No TUN interface, no routes, no NAT rules to set up: WireGuard's endpoint is the
+  server itself.
+- One static binary of about 550 KB, `libc` as only dependency.
+
+## How it works
+
+The daemon loads two programs on the host's interfaces, at traffic control's egress
+and ingress hooks (tcx), and fills the maps they read:
+
+- **Egress**: a UDP datagram of an established connection gets 12 bytes of room after
+  its IP header, as a tunnel's outer header would, and its 8-byte UDP header becomes a
+  20-byte TCP header: ACK and PSH, the connection's next sequence number, taken
+  atomically, and the last one received as acknowledgment. Only headers move, never
+  the payload. PSH keeps receive offloads from merging segments, which could not be
+  split back into datagrams.
+- **Ingress**: a data segment of an established connection loses the first 12 bytes of
+  its TCP header, whose last 8 become the UDP header, and its acknowledgment number
+  advances. Its UDP checksum follows from the TCP one without reading the payload, so
+  a segment damaged on the way becomes a datagram the kernel drops.
+- **Everything else** of the tunnels, handshakes, keepalives and resets, goes to the
+  daemon through a ring buffer and is dropped: the kernel's own TCP never sees it, so
+  never resets a connection it knows nothing of. The daemon sends its segments through
+  raw sockets.
+
+Checksums: WireGuard leaves its UDP checksum to the network card
+(`CHECKSUM_PARTIAL`), which sums from where the UDP header started, now 12 bytes
+into the TCP header, and stores the result 6 bytes further, in the urgent pointer,
+unused without the URG flag. Seeded with the sum of the pseudo-header and the 12 bytes
+before, that field makes the segment's checksum right whatever the checksum field
+holds. Datagrams whose checksum was computed in full get their checksum field set by
+`bpf_l4_csum_replace`, which leaves the others alone: one call covers both cases. The
+packet is also marked encapsulated, with its transport header at the TCP header, as
+for a tunnel: drivers that compute checksums by themselves from that header (Realtek
+`r8169`, Intel `i40e`, `ice`, Mellanox `mlx5`, ...) then leave it to the kernel's
+generic path.
+
+Servers answer SYNs with cookies, as a sequence number, and keep nothing until the
+handshake completes: SYN floods cost them nothing but answers, limited to 200 a
+second with the resets of unknown connections.
+
+## Usage
+
+```
+rustytun [--listen TCP:UDP]... [--remote HOST:PORT]... [options]
+
+  --listen TCP:UDP   accept connections on TCP port TCP, for local UDP port UDP
+  --remote HOST:PORT carry datagrams sent to HOST:PORT over connections to it
+  --interface NAME   interface to work on, those of the default routes if none
+  --keepalive SECS   silence after which clients probe their server, 5 by default
+  --timeout SECS     silence after which a connection is given up, 15 by default
+  --idle SECS        time without datagrams after which clients close, 180 by default
+  --mark MARK        firewall mark of the segments rustytun sends itself, 0 by default
+```
+
+On a server whose WireGuard listens on UDP 51820, taking connections on TCP 1337:
+
+```sh
+rustytun --listen 1337:51820
+```
+
+Its firewall must let the clients' datagrams reach UDP 51820: segments become
+datagrams before netfilter sees them, so TCP 1337 needs no rule there, but a firewall
+in front of the host, such as a cloud provider's, must let it through.
+
+On a client, WireGuard's endpoint is the server, at the TCP port:
+
+```sh
+rustytun --remote 203.0.113.7:1337
+wg set wg0 peer <server key> endpoint 203.0.113.7:1337 persistent-keepalive 25
+```
+
+Every local UDP port sending to a remote gets its own connection, from its own TCP
+port: several WireGuard interfaces can share a server.
+
+**MTU.** Segments are 12 bytes larger than datagrams. Over IPv4, WireGuard's MTU can be
+at most 1428 on a 1500-byte link, as with phantun; 1408 also fits IPv6. Datagrams too
+large for the interface once segments are dropped, and the daemon says so.
+
+**Requirements.** Linux 6.6 or later, for tcx. Ethernet interfaces. `CAP_BPF`,
+`CAP_NET_ADMIN` and `CAP_NET_RAW`, and `CAP_NET_BIND_SERVICE` to listen below 1024.
+
+**Limits.**
+
+- rustytun must work where packets leave the host, after the host's own NAT if any.
+  Started inside a network namespace (a container) that the host masquerades, its
+  segments would reach the host's NAT with their checksum still to be computed, in a
+  way that NAT does not expect: run it on the host instead, which carries the
+  container's datagrams like any other.
+- Datagrams sent with UDP segmentation offload (`UDP_SEGMENT`), IPv4 datagrams without
+  a checksum, empty datagrams, fragments, IPv4 options and IPv6 extension headers are
+  not carried. WireGuard sends none of these.
+- Segments carry no options beyond the SYN's: middleboxes that strip or require TCP
+  timestamps are not handled.
+
+### Logs
+
+Logs go to stderr; `RUSTYTUN_LOG=error|warn|info|debug` sets the level (`info` by
+default). Under systemd, levels are passed to the journal. Every minute, each
+connection that carried anything says how much, and counters of dropped packets that
+grew say why.
+
+```
+203.0.113.7:1337: connecting, for UDP port 51820
+203.0.113.7:1337: connected from port 41755, in 8 ms
+203.0.113.7:1337 (UDP port 51820): 4310 kbit/s up, 21780 kbit/s down
+203.0.113.7:1337: nothing heard for 15 s, connecting again
+```
+
+## Running
+
+### NixOS
+
+```nix
+{
+  inputs.rustytun.url = "git+https://gitea.theo546.cloud/docker/rustytun.git";
+  inputs.rustytun.inputs.nixpkgs.follows = "nixpkgs";
+
+  outputs = { nixpkgs, rustytun, ... }: {
+    nixosConfigurations.edge = nixpkgs.lib.nixosSystem {
+      modules = [
+        rustytun.nixosModules.default
+        {
+          services.rustytun = {
+            enable = true;
+            listen = [ { port = 1337; udpPort = 51820; } ];
+            openFirewall = true;
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+A client sets `remotes = [ "203.0.113.7:1337" ];` instead. The module runs the daemon
+with a dynamic user, the capabilities above and a system call filter, and restarts it
+a second after it stops. `openFirewall` opens the UDP ports of `listen`.
+
+### Docker
+
+```sh
+docker build -t rustytun .
+docker run -d --name rustytun --network host \
+  --cap-add BPF --cap-add NET_ADMIN --cap-add NET_RAW rustytun --listen 1337:51820
+```
+
+## Performance
+
+Between two Hetzner VMs with one shared vCPU each (EPYC Genoa, Debian 13, Linux
+6.12), 3 ms apart, with WireGuard (MTU 1408) alone, over phantun 0.8.1, and over
+rustytun; both hosts with 8 MB UDP buffers, BBR and `fq_codel`. `iperf3` for 15 s
+through WireGuard, two rounds, Mbit/s:
+
+| Link | TCP up | TCP down | UDP up, 1200 B | UDP down, 1200 B |
+|---|---|---|---|---|
+| WireGuard alone | 624-647 | 738-761 | 485-509 | 631-634 |
+| WireGuard over phantun | 335-361 | 268-274 | 273 | 209-246 |
+| WireGuard over rustytun | 643-650 | 753-778 | 488-515 | 618-622 |
+
+WireGuard's encryption fills the vCPU: rustytun adds nothing measurable to it, where
+phantun halves what gets through. At a fixed rate, the CPU each VM spends, kernel
+included, server then client:
+
+| Load | WireGuard alone | over phantun | over rustytun |
+|---|---|---|---|
+| TCP up, 300 Mbit/s | 55 %, 19 % | 92 %, 49-51 % | 55-57 %, 22-23 % |
+| TCP down, 300 Mbit/s | 40-41 %, 33-34 % | 97-98 %, 66-69 %, at 282-292 Mbit/s | 42-45 %, 34-37 % |
+| UDP up, 300 B × 20 000/s | 55-58 %, 44-51 % | 90-92 %, 75-77 % | 51-63 %, 8-56 % |
+| UDP down, 300 B × 20 000/s | 73-74 %, 35-36 % | 98 %, 45-46 % | 77 %, 34-35 % |
+
+Recovery, a client pinging its server through WireGuard 5 times a second:
+
+| Event | Pings lost for |
+|---|---|
+| Server restarted | 1.5 s, until it was back |
+| Link cut both ways for 30 s | 31.2 s: silence noticed after 15 s, connected again within a second of the link's return |
+
+[`bench/`](bench) holds the scripts behind these numbers: `setup.sh` prepares the two
+VMs, `compare.sh` and `recovery.sh` measure, `teardown.sh` cleans up.
+
+Measured by hand on the same VMs: over IPv6, TCP reached 701 Mbit/s up and 754 down.
+With the client in a network namespace behind a NAT that tracks TCP windows and drops
+what it finds invalid (`nf_conntrack_tcp_be_liberal = 0`, `ct state invalid drop`),
+669 Mbit/s up, 737 down, and 30 s of UDP at 400 Mbit/s one way without loss, nothing
+found invalid. When that NAT lost its state, pings stopped for 15.5 s if it did not
+pick up connections midway (`nf_conntrack_tcp_loose = 0`): silence noticed, connected
+again in 3 ms; not at all if it did, as Linux does by default. The first ping through
+a fresh WireGuard handshake, over a connection opening for it, came back in 7 ms.
+
+## Development
+
+```sh
+nix develop          # or any Rust >= 1.92
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+The tests that load the programs need `CAP_BPF` and `CAP_NET_ADMIN`; without them,
+they say so and pass. As root, they run the programs on packets made up for them,
+through `BPF_PROG_TEST_RUN`: datagrams of every length, IPv4 and IPv6, become segments
+with valid checksums and come back unchanged.
+
+`nix flake check` also boots a client behind a strict NAT router and a server, runs
+WireGuard between them over rustytun, and checks that the first handshake gets
+through at once, that bulk traffic never looks invalid to the router, and that the
+client connects again after the server restarts and after the router loses its state.
+
+The programs are written out in [`src/bpf/prog.rs`](src/bpf/prog.rs), through a small
+assembler, rather than built with a compiler toolchain and loaded by a library: they
+are a few hundred instructions.
+
+## License
+
+GNU Affero General Public License v3.0 only, see [LICENSE](LICENSE).

@@ -1,0 +1,465 @@
+//! rustytun: carries UDP over fake TCP connections, as phantun does, but rewrites the
+//! packets in the kernel with eBPF instead of moving them through userspace.
+
+#[macro_use]
+mod log;
+mod bpf;
+mod net;
+mod packet;
+mod tunnel;
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::process::ExitCode;
+use std::ptr;
+use std::time::{Duration, Instant};
+
+use bpf::prog::{self, Conn, Key, Stat};
+use bpf::ringbuf::RingBuf;
+use bpf::{Map, Program};
+use packet::Segment;
+use tunnel::{Config, Kernel, Tunnel};
+
+const USAGE: &str = "\
+usage: rustytun [--listen TCP:UDP]... [--remote HOST:PORT]... [options]
+
+  --listen TCP:UDP   accept connections on TCP port TCP, for local UDP port UDP
+  --remote HOST:PORT carry datagrams sent to HOST:PORT over connections to it
+  --interface NAME   interface to work on, those of the default routes if none
+  --keepalive SECS   silence after which clients probe their server, 5 by default
+  --timeout SECS     silence after which a connection is given up, 15 by default
+  --idle SECS        time without datagrams after which clients close, 180 by default
+  --mark MARK        firewall mark of the segments rustytun sends itself, 0 by default";
+
+/// Connections at most, all of them together.
+const CONNS: u32 = 4096;
+const REMOTES: u32 = 256;
+const EVENTS: u32 = 256 * 1024;
+const REPORT: Duration = Duration::from_secs(60);
+/// How often the interfaces are checked for having been replaced.
+const RECHECK: Duration = Duration::from_secs(5);
+// What epoll says is ready.
+const EVENTS_READY: u64 = 0;
+const SIGNAL: u64 = 1;
+const TICK: u64 = 2;
+
+struct Args {
+    config: Config,
+    interfaces: Vec<String>,
+    mark: u32,
+}
+
+fn parse() -> Result<Args, String> {
+    let mut config = Config {
+        listen: Vec::new(),
+        remotes: Vec::new(),
+        keepalive: Duration::from_secs(5),
+        timeout: Duration::from_secs(15),
+        idle: Duration::from_secs(180),
+    };
+    let (mut interfaces, mut mark) = (Vec::new(), 0);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--help" || arg == "-h" {
+            return Err(String::new());
+        }
+        let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
+        let invalid = || format!("invalid {arg}: {value}");
+        let secs = |value: &str| {
+            value
+                .parse()
+                .ok()
+                .filter(|&secs| secs > 0)
+                .map(Duration::from_secs)
+                .ok_or_else(invalid)
+        };
+        match arg.as_str() {
+            "--listen" => {
+                let (tcp, udp) = value.split_once(':').ok_or_else(invalid)?;
+                let ports = (tcp.parse(), udp.parse());
+                let (Ok(tcp), Ok(udp)) = ports else {
+                    return Err(invalid());
+                };
+                config.listen.push((tcp, udp));
+            }
+            "--remote" => {
+                let addrs: Vec<SocketAddr> = (value.as_str())
+                    .to_socket_addrs()
+                    .map_err(|e| format!("{value}: {e}"))?
+                    .collect();
+                config.remotes.extend(addrs);
+            }
+            "--interface" => interfaces.push(value),
+            "--keepalive" => config.keepalive = secs(&value)?,
+            "--timeout" => config.timeout = secs(&value)?,
+            "--idle" => config.idle = secs(&value)?,
+            "--mark" => mark = value.parse().map_err(|_| invalid())?,
+            _ => return Err(format!("unknown option {arg}")),
+        }
+    }
+    if config.listen.is_empty() && config.remotes.is_empty() {
+        return Err("nothing to do: give --listen or --remote".into());
+    }
+    let mut tcp: Vec<u16> = config.listen.iter().map(|&(tcp, _)| tcp).collect();
+    tcp.sort_unstable();
+    if tcp.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("a TCP port is listened on twice".into());
+    }
+    if config.keepalive >= config.timeout {
+        return Err("--keepalive must be shorter than --timeout".into());
+    }
+    if interfaces.is_empty() {
+        interfaces = net::default_interfaces();
+        if interfaces.is_empty() {
+            return Err("no default route: give --interface".into());
+        }
+    }
+    Ok(Args {
+        config,
+        interfaces,
+        mark,
+    })
+}
+
+/// The maps, and what else connections need from the system.
+struct System {
+    ports: Map,
+    conns: Map,
+    remotes: Map,
+    raw: net::Raw,
+    reserved: HashMap<u16, OwnedFd>,
+    mark: u32,
+}
+
+impl Kernel for System {
+    fn conn(&self, key: &Key) -> io::Result<Option<Conn>> {
+        self.conns.get(key)
+    }
+
+    fn set_conn(&mut self, key: &Key, conn: &Conn) -> io::Result<()> {
+        self.conns.insert(key, conn)
+    }
+
+    fn remove_conn(&mut self, key: &Key) -> io::Result<()> {
+        match self.conns.remove(key) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    fn set_port(&mut self, port: u16, value: u32) -> io::Result<()> {
+        self.ports.insert(&u32::from(port), &value)
+    }
+
+    fn add_remote(&mut self, key: &Key) -> io::Result<()> {
+        self.remotes.insert(key, &1u8)
+    }
+
+    fn reserve(&mut self, local: IpAddr) -> io::Result<u16> {
+        let (fd, port) = net::reserve(SocketAddr::new(local, 0))?;
+        self.reserved.insert(port, fd);
+        Ok(port)
+    }
+
+    fn release(&mut self, port: u16) {
+        self.reserved.remove(&port);
+    }
+
+    fn source_for(&self, to: SocketAddr) -> io::Result<IpAddr> {
+        net::source_for(to, self.mark)
+    }
+
+    fn send(&mut self, segment: &Segment, payload: &[u8]) -> io::Result<()> {
+        self.raw
+            .send(&packet::build(segment, payload), segment.dst.ip())
+    }
+
+    fn random(&mut self) -> u32 {
+        let mut value = 0u32;
+        // SAFETY: `value` is valid for its 4 bytes. getrandom(2) cannot fail for so
+        // few bytes once the pool is initialized, which it is after boot.
+        unsafe { libc::getrandom(ptr::from_mut(&mut value).cast(), 4, 0) };
+        value
+    }
+}
+
+/// The programs on one interface, until the links close.
+struct Attached {
+    name: String,
+    index: u32,
+    mtu: u32,
+    _links: [OwnedFd; 2],
+}
+
+fn attach(name: &str, maps: &prog::Maps) -> io::Result<Attached> {
+    let with_name = |e: io::Error| io::Error::new(e.kind(), format!("{name}: {e}"));
+    let (index, mtu) = (net::interface(name)?, net::mtu(name).map_err(with_name)?);
+    let egress = Program::load("rustytun_out", &prog::egress(maps, mtu))?;
+    let ingress = Program::load("rustytun_in", &prog::ingress(maps))?;
+    Ok(Attached {
+        name: name.to_owned(),
+        index,
+        mtu,
+        _links: [
+            egress.attach(index, bpf::TCX_EGRESS).map_err(with_name)?,
+            ingress.attach(index, bpf::TCX_INGRESS).map_err(with_name)?,
+        ],
+    })
+}
+
+/// Reads each anomaly's counter, and says what its growth means.
+struct Anomalies {
+    stats: Map,
+    cpus: usize,
+    seen: Vec<u64>,
+}
+
+impl Anomalies {
+    fn check(&mut self) {
+        for (stat, meaning) in [
+            (
+                Stat::EventsLost,
+                "events lost, userspace too slow to read them",
+            ),
+            (
+                Stat::Segmented,
+                "datagrams dropped, sent with UDP segmentation offload",
+            ),
+            (
+                Stat::TooBig,
+                "datagrams dropped, too large for the interface's MTU once 12 bytes larger: lower the tunnel's MTU",
+            ),
+            (
+                Stat::Unsupported,
+                "datagrams dropped, empty or without a checksum",
+            ),
+            (Stat::Merged, "segments dropped, merged by receive offload"),
+            (Stat::Failed, "packets the kernel could not resize"),
+        ] {
+            let index = stat as usize;
+            let Ok(count) = self.stats.counter(index as u32, self.cpus) else {
+                continue;
+            };
+            if count > self.seen[index] {
+                warn!("{} {meaning}", count - self.seen[index]);
+                self.seen[index] = count;
+            }
+        }
+    }
+}
+
+fn epoll_add(epoll: &OwnedFd, fd: i32, token: u64) -> io::Result<()> {
+    let mut event = libc::epoll_event {
+        events: libc::EPOLLIN as u32,
+        u64: token,
+    };
+    // SAFETY: `event` is valid for the call.
+    if unsafe { libc::epoll_ctl(epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &raw mut event) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn owned(fd: i32) -> io::Result<OwnedFd> {
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a descriptor the kernel just made.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// SIGINT and SIGTERM, blocked and read from a descriptor.
+fn signals() -> io::Result<OwnedFd> {
+    // SAFETY: a set initialized by sigemptyset before use.
+    unsafe {
+        let mut set = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, libc::SIGINT);
+        libc::sigaddset(&raw mut set, libc::SIGTERM);
+        libc::sigprocmask(libc::SIG_BLOCK, &raw const set, ptr::null_mut());
+        owned(libc::signalfd(-1, &raw const set, libc::SFD_CLOEXEC))
+    }
+}
+
+/// A descriptor readable every second.
+fn ticker() -> io::Result<OwnedFd> {
+    // SAFETY: no pointers.
+    let fd = owned(unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC) })?;
+    let second = libc::timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    let spec = libc::itimerspec {
+        it_interval: second,
+        it_value: second,
+    };
+    // SAFETY: `spec` is valid for the call.
+    if unsafe { libc::timerfd_settime(fd.as_raw_fd(), 0, &raw const spec, ptr::null_mut()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+fn drain(fd: &OwnedFd, len: usize) {
+    let mut buf = [0u8; 128];
+    // SAFETY: `buf` holds `len` bytes; nothing to do on failure, the next read retries.
+    unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), len.min(buf.len())) };
+}
+
+#[allow(clippy::too_many_lines)]
+fn run(args: Args) -> io::Result<()> {
+    let ports = Map::array::<u32>("rt_ports", 1 << 16)?;
+    let conns = Map::hash::<Key, Conn>("rt_conns", CONNS)?;
+    let remotes = Map::hash::<Key, u8>("rt_remotes", REMOTES)?;
+    let events = RingBuf::new("rt_events", EVENTS)?;
+    let stats = Map::counters("rt_stats", prog::STATS)?;
+    let maps = prog::Maps {
+        ports: ports.fd(),
+        conns: conns.fd(),
+        remotes: remotes.fd(),
+        events: events.fd(),
+        stats: stats.fd(),
+    };
+
+    // The listening ports stay ours: no other socket of the host takes them.
+    let mut listening = Vec::new();
+    for &(tcp, _) in &args.config.listen {
+        let any = SocketAddr::new(IpAddr::from([0u16; 8]), tcp);
+        let reserved =
+            net::reserve(any).or_else(|_| net::reserve(SocketAddr::new([0; 4].into(), tcp)));
+        listening
+            .push(reserved.map_err(|e| io::Error::new(e.kind(), format!("TCP port {tcp}: {e}")))?);
+    }
+
+    let system = System {
+        ports,
+        conns,
+        remotes,
+        raw: net::Raw::new(args.mark)?,
+        reserved: HashMap::new(),
+        mark: args.mark,
+    };
+    let (listen, remotes) = (args.config.listen.clone(), args.config.remotes.clone());
+    let mut tunnel = Tunnel::new(system, args.config, Instant::now())?;
+    let mut attached = Vec::new();
+    for name in &args.interfaces {
+        attached.push(attach(name, &maps)?);
+    }
+    for (tcp, udp) in listen {
+        info!("listening on TCP port {tcp}, for UDP port {udp}");
+    }
+    for remote in remotes {
+        info!("carrying datagrams to {remote}");
+    }
+    info!("on {}", args.interfaces.join(", "));
+
+    let mut anomalies = Anomalies {
+        stats,
+        cpus: bpf::possible_cpus()?,
+        seen: vec![0; prog::STATS as usize],
+    };
+    // SAFETY: no pointers.
+    let epoll = owned(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })?;
+    let (signals, ticker) = (signals()?, ticker()?);
+    epoll_add(&epoll, events.fd(), EVENTS_READY)?;
+    epoll_add(&epoll, signals.as_raw_fd(), SIGNAL)?;
+    epoll_add(&epoll, ticker.as_raw_fd(), TICK)?;
+    let (mut reported, mut rechecked) = (Instant::now(), Instant::now());
+    let mut ready = [libc::epoll_event { events: 0, u64: 0 }; 4];
+    loop {
+        // SAFETY: `ready` is valid for its length.
+        let n = unsafe {
+            libc::epoll_wait(
+                epoll.as_raw_fd(),
+                ready.as_mut_ptr(),
+                ready.len() as i32,
+                -1,
+            )
+        };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        let now = Instant::now();
+        for event in &ready[..n as usize] {
+            match event.u64 {
+                EVENTS_READY => events.drain(|record| {
+                    if record.len() >= 8 {
+                        let kind = u32::from_ne_bytes(record[..4].try_into().expect("4 bytes"));
+                        let len = u32::from_ne_bytes(record[4..8].try_into().expect("4 bytes"));
+                        let data = &record[8..];
+                        tunnel.event(kind, &data[..(len as usize).min(data.len())], now);
+                    }
+                }),
+                SIGNAL => {
+                    info!("stopping");
+                    tunnel.shutdown();
+                    return Ok(());
+                }
+                _ => {
+                    drain(&ticker, 8);
+                    tunnel.tick(now);
+                    if now - reported >= REPORT {
+                        tunnel.report(now - reported);
+                        anomalies.check();
+                        reported = now;
+                    }
+                    if now - rechecked >= RECHECK {
+                        rechecked = now;
+                        recheck(&mut attached, &maps);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Attaches the programs again to interfaces replaced since, as a new interface of
+/// the same name has none, and to those whose MTU changed.
+fn recheck(attached: &mut [Attached], maps: &prog::Maps) {
+    for slot in attached {
+        let (Ok(index), Ok(mtu)) = (net::interface(&slot.name), net::mtu(&slot.name)) else {
+            continue;
+        };
+        if (index, mtu) == (slot.index, slot.mtu) {
+            continue;
+        }
+        match attach(&slot.name.clone(), maps) {
+            Ok(new) => {
+                info!("{}: changed, programs attached again", slot.name);
+                *slot = new;
+            }
+            Err(e) => warn!("{e}"),
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    log::init();
+    let args = match parse() {
+        Ok(args) => args,
+        Err(e) if e.is_empty() => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("{e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            error!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
