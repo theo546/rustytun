@@ -526,3 +526,13 @@ fn kept_datagrams_go_without_word_from_the_server() {
         [(syn.seq.wrapping_add(1), b"initiation".to_vec())]
     );
 }
+
+#[test]
+fn reports_start_over_even_when_too_quiet_to_tell() {
+    let mut pair = Pair::new();
+    pair.connect();
+    let key = key(51820, SERVER_ADDR.parse().unwrap());
+    pair.client.flows.get_mut(&key).unwrap().up = 100;
+    pair.client.report(Duration::from_secs(60));
+    assert_eq!(pair.client.flows[&key].up, 0);
+}

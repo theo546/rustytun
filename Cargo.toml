@@ -2,7 +2,7 @@
 name = "rustytun"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.88"
 description = "UDP over fake TCP, rewritten in the kernel by eBPF: phantun's job without a userspace hop"
 license = "AGPL-3.0-only"
 publish = false

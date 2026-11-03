@@ -493,7 +493,6 @@ impl<K: Kernel> Tunnel<K> {
             let mut flow = Flow::new(Role::Server, segment.src, segment.dst.ip(), udp, now);
             flow.state = State::Established;
             flow.tcp_port = segment.dst.port();
-            flow.isn = isn;
             flow.snd = segment.ack;
             flow.rcv = segment.seq.wrapping_add(segment.len as u32);
             let conn = Conn {
@@ -655,17 +654,14 @@ impl<K: Kernel> Tunnel<K> {
     pub fn report(&mut self, period: Duration) {
         for flow in self.flows.values_mut() {
             let rate = |bytes: u64| bytes * 8 / 1000 / period.as_secs().max(1);
-            if rate(flow.up) == 0 && rate(flow.down) == 0 {
-                continue;
-            }
-            info!(
-                "{} (UDP port {}): {} kbit/s up, {} kbit/s down",
-                flow.remote,
-                flow.udp_port,
-                rate(flow.up),
-                rate(flow.down)
-            );
+            let (up, down) = (rate(flow.up), rate(flow.down));
             (flow.up, flow.down) = (0, 0);
+            if up != 0 || down != 0 {
+                info!(
+                    "{} (UDP port {}): {up} kbit/s up, {down} kbit/s down",
+                    flow.remote, flow.udp_port
+                );
+            }
         }
     }
 

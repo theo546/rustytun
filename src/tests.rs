@@ -249,8 +249,13 @@ fn datagrams_become_segments_and_back() {
         }
     }
     assert_eq!(rig.events(), []);
-    assert_eq!(rig.stat(Stat::Sent), 12);
-    assert_eq!(rig.stat(Stat::Received), 24);
+
+    // A datagram that fills the 1500-byte MTU would not leave once a segment.
+    let (local, peer): (SocketAddr, SocketAddr) =
+        (LOCAL_V4.parse().unwrap(), PEER_V4.parse().unwrap());
+    let mut packet = udp(local, peer, &payload(1500 - 28));
+    assert_eq!(rig.egress.run(&mut packet).unwrap(), DROP);
+    assert_eq!(rig.stat(Stat::TooBig), 1);
 }
 
 #[test]
@@ -319,7 +324,6 @@ fn what_is_not_data_goes_to_userspace() {
     assert_eq!(events.len(), MAX_PUNTS as usize);
     let data = &b"data"[..];
     assert_eq!(packet::udp(&events[7].1), Some((local, peer, Some(data))));
-    assert_eq!(rig.stat(Stat::NotEstablished), 2);
 
     // Its SYN-ACK goes to userspace, and not to the kernel's TCP.
     rig.ports

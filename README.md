@@ -223,7 +223,7 @@ a fresh WireGuard handshake, over a connection opening for it, came back in 7 ms
 ## Development
 
 ```sh
-nix develop          # or any Rust >= 1.92
+nix develop          # or any Rust >= 1.88
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test

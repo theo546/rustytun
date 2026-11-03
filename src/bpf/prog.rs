@@ -80,19 +80,11 @@ pub const EVENT_DATA: usize = 104;
 /// A datagram as large as a standard Ethernet frame carries, and some.
 pub const DATAGRAM: usize = 1600;
 
-/// Counters, per CPU.
+/// Packets dropped for a reason userspace reports, counted per CPU.
 #[derive(Clone, Copy, Debug)]
 pub enum Stat {
-    /// Datagrams turned into segments.
-    Sent,
-    /// Segments turned into datagrams.
-    Received,
-    /// Copied to userspace.
-    Events,
     /// Dropped, userspace's buffer being full.
     EventsLost,
-    /// Datagrams of a connection not established yet.
-    NotEstablished,
     /// Datagrams sent with UDP segmentation offload, which could only leave as UDP.
     Segmented,
     /// Datagrams too large for the interface once segments.
@@ -396,11 +388,6 @@ impl<'a> Gen<'a> {
         a.bind(done);
     }
 
-    fn count_stat(&mut self, stat: Stat) {
-        self.asm.mov_imm(R9, stat as i32);
-        self.count(R9);
-    }
-
     fn fail_with(&mut self, stat: Stat) {
         self.asm.mov_imm(R9, stat as i32);
         self.asm.jump(self.fail);
@@ -462,7 +449,6 @@ impl<'a> Gen<'a> {
             a.call(RINGBUF_OUTPUT);
             a.jump_if_imm(Cond::Ne, R0, 0, lost);
         }
-        self.count_stat(Stat::Events);
         self.asm.jump(drop);
         self.asm.bind(lost);
         self.fail_with(Stat::EventsLost);
@@ -597,7 +583,6 @@ fn egress_family(g: &mut Gen, family: Family, mtu: i32) {
         a.store(Size::U16, R2, ETH + 4, R1);
     }
     tcp_header(g, family);
-    g.count_stat(Stat::Sent);
     g.asm.jump(g.next);
 
     let a = &mut g.asm;
@@ -614,7 +599,7 @@ fn egress_family(g: &mut Gen, family: Family, mtu: i32) {
     a.fetch_add32(R7, PUNTS, R1);
     a.mov_imm(R9, EVENT_FLOW as i32);
     a.jump_if_imm(Cond::Le, R1, MAX_PUNTS as i32 - 1, g.punt);
-    g.fail_with(Stat::NotEstablished);
+    a.jump(g.drop);
 
     for (label, stat) in [
         (segmented, Stat::Segmented),
@@ -849,7 +834,6 @@ fn ingress_family(g: &mut Gen, family: Family) {
         a.mov_imm(R5, RECOMPUTE_CSUM);
         a.call(SKB_STORE_BYTES);
     }
-    g.count_stat(Stat::Received);
     g.asm.jump(g.next);
 
     let a = &mut g.asm;

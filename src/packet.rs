@@ -120,7 +120,7 @@ fn octets(ip: IpAddr) -> Vec<u8> {
 }
 
 /// The TCP checksum of `l4`, header and data, whose checksum field holds zero.
-pub fn checksum(src: IpAddr, dst: IpAddr, l4: &[u8]) -> u16 {
+fn checksum(src: IpAddr, dst: IpAddr, l4: &[u8]) -> u16 {
     let mut acc = sum(0, &octets(src));
     acc = sum(acc, &octets(dst));
     acc += 6 + l4.len() as u32;

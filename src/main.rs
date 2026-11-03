@@ -307,10 +307,17 @@ fn ticker() -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-fn drain(fd: &OwnedFd, len: usize) {
-    let mut buf = [0u8; 128];
-    // SAFETY: `buf` holds `len` bytes; nothing to do on failure, the next read retries.
-    unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), len.min(buf.len())) };
+/// Acknowledges the ticker's expirations, a count of 8 bytes.
+fn acknowledge(ticker: &OwnedFd) {
+    let mut expirations = 0u64;
+    // SAFETY: `expirations` holds the 8 bytes read; on failure, the next tick reads them.
+    unsafe {
+        libc::read(
+            ticker.as_raw_fd(),
+            ptr::from_mut(&mut expirations).cast(),
+            8,
+        )
+    };
 }
 
 #[allow(clippy::too_many_lines)]
@@ -348,7 +355,6 @@ fn run(args: Args) -> io::Result<()> {
     };
     let (listen, remotes) = (args.config.listen.clone(), args.config.remotes.clone());
     let mut tunnel = Tunnel::new(system, args.config, Instant::now())?;
-    let mut attached = Vec::new();
     let interfaces = if args.interfaces.is_empty() {
         let found = routes::default_interfaces()
             .map_err(|e| io::Error::new(e.kind(), format!("default routes: {e}")))?;
@@ -361,9 +367,9 @@ fn run(args: Args) -> io::Result<()> {
     } else {
         args.interfaces
     };
-    for name in &interfaces {
-        attached.push(attach(name, &maps)?);
-    }
+    let mut attached = (interfaces.iter())
+        .map(|name| attach(name, &maps))
+        .collect::<io::Result<Vec<_>>>()?;
     for (tcp, udp) in listen {
         info!("listening on TCP port {tcp}, for UDP port {udp}");
     }
@@ -384,7 +390,7 @@ fn run(args: Args) -> io::Result<()> {
     epoll_add(&epoll, signals.as_raw_fd(), SIGNAL)?;
     epoll_add(&epoll, ticker.as_raw_fd(), TICK)?;
     let (mut reported, mut rechecked) = (Instant::now(), Instant::now());
-    let mut ready = [libc::epoll_event { events: 0, u64: 0 }; 4];
+    let mut ready = [libc::epoll_event { events: 0, u64: 0 }; 3];
     loop {
         // SAFETY: `ready` is valid for its length.
         let n = unsafe {
@@ -419,7 +425,7 @@ fn run(args: Args) -> io::Result<()> {
                     return Ok(());
                 }
                 _ => {
-                    drain(&ticker, 8);
+                    acknowledge(&ticker);
                     tunnel.tick(now);
                     if now - reported >= REPORT {
                         tunnel.report(now - reported);
