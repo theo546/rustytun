@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use crate::bpf::prog::{
@@ -54,6 +54,11 @@ const SYN_INTERVAL: Duration = Duration::from_secs(1);
 const SYN_TRIES: u32 = 4;
 /// Answers to segments of no connection, per second: SYN-ACKs and resets.
 const ANSWERS: f64 = 200.0;
+/// Of those, the answers per second to one source, see [`source_of`], and the
+/// connections it keeps: a host needs one answer per SYN, a second apart, and one
+/// connection per WireGuard interface, two while it reconnects.
+const SOURCE_ANSWERS: f64 = 10.0;
+const SOURCE_CONNS: u32 = 64;
 /// Cookies hold for one or two of these.
 const COOKIE_PERIOD: u64 = 64;
 
@@ -134,6 +139,46 @@ impl Flow {
     }
 }
 
+/// An allowance of `rate` a second, a second's worth at most.
+struct Bucket {
+    rate: f64,
+    tokens: f64,
+    refilled: Instant,
+}
+
+impl Bucket {
+    fn new(rate: f64, now: Instant) -> Self {
+        Self {
+            rate,
+            tokens: rate,
+            refilled: now,
+        }
+    }
+
+    /// What is left, with what came since last asked.
+    fn left(&mut self, now: Instant) -> f64 {
+        let refill = (now - self.refilled).as_secs_f64() * self.rate;
+        self.tokens = (self.tokens + refill).min(self.rate);
+        self.refilled = now;
+        self.tokens
+    }
+}
+
+/// What a source of segments to the listening ports was given.
+struct Source {
+    answers: Bucket,
+    conns: u32,
+}
+
+/// The source of segments from `ip`: the address itself, or for IPv6 its /64, the
+/// least a network gets, so that one host does not pass for many.
+fn source_of(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & u128::MAX << 64).into(),
+    }
+}
+
 pub fn key(udp_port: u16, remote: SocketAddr) -> Key {
     let ip = match remote.ip() {
         IpAddr::V4(v4) => v4.to_ipv6_mapped(),
@@ -156,9 +201,9 @@ pub struct Tunnel<K> {
     delivers: HashMap<u16, u16>,
     cookies: RandomState,
     start: Instant,
-    /// Answers still allowed, refilled over time.
-    answers: f64,
-    refilled: Instant,
+    answers: Bucket,
+    /// The sources answered lately, and those with connections.
+    sources: HashMap<IpAddr, Source>,
 }
 
 impl<K: Kernel> Tunnel<K> {
@@ -171,8 +216,8 @@ impl<K: Kernel> Tunnel<K> {
             delivers: HashMap::new(),
             cookies: RandomState::new(),
             start: now,
-            answers: ANSWERS,
-            refilled: now,
+            answers: Bucket::new(ANSWERS, now),
+            sources: HashMap::new(),
         };
         for (tcp, udp) in tunnel.config.listen.clone() {
             tunnel.port(udp, |value| value | SERVER)?;
@@ -453,15 +498,37 @@ impl<K: Kernel> Tunnel<K> {
         self.cookies.hash_one((segment.src, segment.dst, epoch)) as u32
     }
 
-    fn may_answer(&mut self, now: Instant) -> bool {
-        let refill = (now - self.refilled).as_secs_f64() * ANSWERS;
-        self.answers = (self.answers + refill).min(ANSWERS);
-        self.refilled = now;
-        if self.answers < 1.0 {
+    /// Whether an answer may go to `to`, counted if so. Sources are kept from their
+    /// first answer, so that no more come a second than answers.
+    fn may_answer(&mut self, to: IpAddr, now: Instant) -> bool {
+        if self.answers.left(now) < 1.0 {
             return false;
         }
-        self.answers -= 1.0;
+        let source = self.source(to, now);
+        if source.answers.left(now) < 1.0 {
+            return false;
+        }
+        source.answers.tokens -= 1.0;
+        self.answers.tokens -= 1.0;
         true
+    }
+
+    /// Counts a connection from `ip`, unless its source has as many as it may.
+    fn admit(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let source = self.source(ip, now);
+        if source.conns == SOURCE_CONNS {
+            debug!("{ip}: refused, its source has {SOURCE_CONNS} connections already");
+            return false;
+        }
+        source.conns += 1;
+        true
+    }
+
+    fn source(&mut self, ip: IpAddr, now: Instant) -> &mut Source {
+        (self.sources.entry(source_of(ip))).or_insert_with(|| Source {
+            answers: Bucket::new(SOURCE_ANSWERS, now),
+            conns: 0,
+        })
     }
 
     /// A segment to a listening port, of no connection: a SYN gets a SYN-ACK whose
@@ -478,8 +545,9 @@ impl<K: Kernel> Tunnel<K> {
             flags,
             len: 0,
         };
+        let from = segment.src.ip();
         if flags == SYN {
-            if self.may_answer(now) {
+            if self.may_answer(from, now) {
                 let cookie = self.cookie(segment, epoch);
                 self.send(&reply(cookie, segment.seq.wrapping_add(1), SYN | ACK));
             }
@@ -488,7 +556,7 @@ impl<K: Kernel> Tunnel<K> {
         let isn = segment.ack.wrapping_sub(1);
         let valid = isn == self.cookie(segment, epoch)
             || (epoch > 0 && isn == self.cookie(segment, epoch - 1));
-        if flags == ACK && valid {
+        if flags == ACK && valid && self.admit(from, now) {
             let key = key(udp, segment.src);
             let mut flow = Flow::new(Role::Server, segment.src, segment.dst.ip(), udp, now);
             flow.state = State::Established;
@@ -509,7 +577,7 @@ impl<K: Kernel> Tunnel<K> {
             self.flows.insert(key, flow);
             self.try_io(|t| t.kernel.set_conn(&key, &conn));
             self.send(&ack);
-        } else if flags & RST == 0 && self.may_answer(now) {
+        } else if flags & RST == 0 && self.may_answer(from, now) {
             let rst = if flags & ACK == 0 {
                 let len = segment.len as u32 + u32::from(flags & (SYN | FIN) != 0);
                 reply(0, segment.seq.wrapping_add(len), RST | ACK)
@@ -539,6 +607,10 @@ impl<K: Kernel> Tunnel<K> {
             self.kernel.release(flow.tcp_port);
             self.try_io(|t| t.deliver(flow.tcp_port, None));
         }
+        if flow.role == Role::Server {
+            let source = self.sources.get_mut(&source_of(flow.remote.ip()));
+            source.expect("a source").conns -= 1;
+        }
     }
 
     /// Resets an established connection's peer, so that it does not wait for it.
@@ -558,6 +630,9 @@ impl<K: Kernel> Tunnel<K> {
         for key in keys {
             self.tick_flow(key, now);
         }
+        // Sources with no connection and all their answers are as good as unknown.
+        (self.sources)
+            .retain(|_, source| source.conns > 0 || source.answers.left(now) < SOURCE_ANSWERS);
     }
 
     fn tick_flow(&mut self, key: Key, now: Instant) {

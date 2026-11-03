@@ -398,34 +398,101 @@ fn cookies_are_checked() {
     assert!(pair.server_conn().is_some());
 }
 
+/// A segment from `src` to the server's listening port.
+fn to_server(src: &str, flags: u8) -> Segment {
+    let src: SocketAddr = src.parse().unwrap();
+    let dst = if src.is_ipv4() {
+        SERVER_ADDR
+    } else {
+        "[2001:db8::7]:1337"
+    };
+    Segment {
+        src,
+        dst: dst.parse().unwrap(),
+        seq: 1,
+        ack: 0,
+        flags,
+        len: 0,
+    }
+}
+
+/// SYNs from 100 ports of `host`, and how many the server answered.
+fn syns(pair: &mut Pair, host: &str) -> usize {
+    for port in 1000..1100 {
+        let syn = to_server(&format!("{host}:{port}"), SYN);
+        pair.server
+            .event(EVENT_SEGMENT, &packet::build(&syn, &[]), pair.now);
+    }
+    pair.server.kernel().take().len()
+}
+
+/// Completes a handshake from `src` with a cookie got earlier, and says how the
+/// server answered.
+fn handshake(pair: &mut Pair, src: &str) -> u8 {
+    let mut ack = to_server(src, ACK);
+    ack.ack = pair.server.cookie(&ack, 0).wrapping_add(1);
+    pair.server
+        .event(EVENT_SEGMENT, &packet::build(&ack, &[]), pair.now);
+    pair.server.kernel().take()[0].flags
+}
+
 #[test]
 fn answers_to_strangers_are_limited() {
     let mut pair = Pair::new();
-    for port in 0..1000 {
-        let syn = Segment {
-            src: SocketAddr::new([192, 0, 2, 1].into(), 1000 + port),
-            dst: SERVER_ADDR.parse().unwrap(),
-            seq: 1,
-            ack: 0,
-            flags: SYN,
-            len: 0,
-        };
+    for host in 0..1000 {
+        let syn = to_server(&format!("198.18.{}.{}:1000", host >> 8, host & 255), SYN);
         pair.server
             .event(EVENT_SEGMENT, &packet::build(&syn, &[]), pair.now);
     }
     assert_eq!(pair.server.kernel().take().len(), ANSWERS as usize);
+    // The sources not answered are not kept either.
+    assert_eq!(pair.server.sources.len(), ANSWERS as usize);
+    // A tenth of a second brings 20 more, here to two sources.
     pair.now += Duration::from_millis(100);
-    let syn = Segment {
-        src: "192.0.2.2:1".parse().unwrap(),
-        dst: SERVER_ADDR.parse().unwrap(),
-        seq: 1,
-        ack: 0,
-        flags: SYN,
-        len: 0,
-    };
+    assert_eq!(syns(&mut pair, "192.0.2.2"), SOURCE_ANSWERS as usize);
+    assert_eq!(syns(&mut pair, "192.0.2.3"), SOURCE_ANSWERS as usize);
+    assert_eq!(syns(&mut pair, "192.0.2.4"), 0);
+}
+
+#[test]
+fn one_source_gets_its_share_of_answers() {
+    let mut pair = Pair::new();
+    assert_eq!(syns(&mut pair, "192.0.2.1"), SOURCE_ANSWERS as usize);
+    assert_eq!(syns(&mut pair, "192.0.2.1"), 0);
+    assert_eq!(syns(&mut pair, "192.0.2.2"), SOURCE_ANSWERS as usize);
+    // An IPv6 source is a /64.
+    assert_eq!(syns(&mut pair, "[2001:db8::1]"), SOURCE_ANSWERS as usize);
+    assert_eq!(syns(&mut pair, "[2001:db8::2]"), 0);
+    assert_eq!(
+        syns(&mut pair, "[2001:db8:0:1::1]"),
+        SOURCE_ANSWERS as usize
+    );
+    pair.now += Duration::from_secs(1);
+    assert_eq!(syns(&mut pair, "192.0.2.1"), SOURCE_ANSWERS as usize);
+}
+
+#[test]
+fn one_source_keeps_so_many_connections() {
+    let mut pair = Pair::new();
+    for port in 0..SOURCE_CONNS {
+        assert_eq!(
+            handshake(&mut pair, &format!("192.0.2.1:{}", 1000 + port)),
+            ACK
+        );
+    }
+    // One more gets the reset of a closed port, another source its connection.
+    assert_eq!(handshake(&mut pair, "192.0.2.1:2000"), RST);
+    assert_eq!(handshake(&mut pair, "192.0.2.2:1000"), ACK);
+    // One that closes makes room.
+    let rst = to_server("192.0.2.1:1000", RST);
     pair.server
-        .event(EVENT_SEGMENT, &packet::build(&syn, &[]), pair.now);
-    assert_eq!(pair.server.kernel().take().len(), 1);
+        .event(EVENT_SEGMENT, &packet::build(&rst, &[]), pair.now);
+    assert_eq!(handshake(&mut pair, "192.0.2.1:2000"), ACK);
+    assert_eq!(pair.server.kernel().conns.len(), SOURCE_CONNS as usize + 1);
+    // Silent, they are forgotten, and their sources with them.
+    pair.after(15);
+    assert!(pair.server.kernel().conns.is_empty());
+    assert!(pair.server.sources.is_empty());
 }
 
 #[test]

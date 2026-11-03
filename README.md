@@ -60,7 +60,9 @@ generic path.
 
 Servers answer SYNs with cookies, as a sequence number, and keep nothing until the
 handshake completes: SYN floods cost them nothing but answers, limited to 200 a
-second with the resets of unknown connections.
+second with the resets of unknown connections. One source, an IPv4 address or an
+IPv6 /64, gets 10 of them a second and keeps 64 connections at most, so that it can
+neither starve the others of answers nor fill the 4096 connections of the table.
 
 ## Usage
 
