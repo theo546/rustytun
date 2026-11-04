@@ -259,6 +259,24 @@ fn silence_gets_probed_and_answered() {
 }
 
 #[test]
+fn unanswered_probes_go_again_each_second() {
+    let mut pair = Pair::new();
+    pair.connect();
+    pair.after(5);
+    // Lost, as on a congested link, nine of them.
+    for _ in 0..9 {
+        let lost = pair.client.kernel().take();
+        assert!(lost.len() == 1 && lost[0].is_bare_ack());
+        pair.after(1);
+    }
+    // The tenth reaches the server before it forgets the connection.
+    assert_eq!(pair.exchange(), 2, "the probe and its answer");
+    pair.after(1);
+    assert!(pair.server_conn().is_some());
+    assert_eq!(pair.client.kernel().sent, []);
+}
+
+#[test]
 fn a_silent_server_gets_a_new_connection() {
     let mut pair = Pair::new();
     pair.connect();

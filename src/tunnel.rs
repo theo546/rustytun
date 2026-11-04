@@ -720,9 +720,10 @@ impl<K: Kernel> Tunnel<K> {
             return self.replay(key);
         }
         let segment = if flow.role == Role::Client && silence >= keepalive {
-            // A keepalive probe, as TCP's: one byte before what is next.
-            (now - flow.sent >= keepalive)
-                .then(|| flow.segment(flow.snd.wrapping_sub(1), flow.rcv, ACK))
+            // A keepalive probe, as TCP's: one byte before what is next. Again each
+            // tick until answered, so that only an outage, not a few losses on a
+            // congested link, outlasts the timeout.
+            Some(flow.segment(flow.snd.wrapping_sub(1), flow.rcv, ACK))
         } else {
             // Middleboxes tracking windows want to see acknowledgments now and then.
             (received && !sent).then(|| flow.segment(flow.snd, flow.rcv, ACK))

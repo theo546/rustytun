@@ -17,9 +17,9 @@ WireGuard ── UDP ──► [egress: UDP → TCP] ══ fake TCP ══ NAT 
   sequence and acknowledgment numbers that track what was sent, window scaling, valid
   checksums. Home routers that track TCP windows and drop what they find invalid let
   them through.
-- Keepalives: a client probes a silent server, and connects again from a new port when
-  it stays silent, when it resets the connection, or when it restarts. Servers forget
-  silent clients.
+- Keepalives: a client probes a silent server, each second until answered, and
+  connects again from a new port when it stays silent, when it resets the connection,
+  or when it restarts. Servers forget silent clients.
 - Datagrams sent while a connection opens are sent once it is open: WireGuard's
   handshake does not wait for its own retry.
 - No TUN interface, no routes, no NAT rules to set up: WireGuard's endpoint is the
