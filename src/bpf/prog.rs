@@ -1,9 +1,10 @@
 //! The two programs, on each interface: egress turns the tunnels' UDP datagrams into
 //! TCP segments as they leave, ingress turns the segments back into datagrams before
-//! the kernel's network stack sees them. The connections' state lives in maps that
-//! userspace fills; whatever these programs do not handle is copied to userspace and
-//! dropped, so that the kernel's TCP never answers for a connection it knows nothing
-//! about.
+//! the kernel's network stack sees them, and answers those to a listening port of no
+//! connection, as a TCP listening with SYN cookies would. The connections' state lives
+//! in maps that userspace fills; whatever else these programs do not handle is copied
+//! to userspace and dropped, so that the kernel's TCP never answers for a connection
+//! it knows nothing about.
 //!
 //! The segments carry 12 bytes more than the datagrams: the TCP header is 20 bytes,
 //! UDP's 8. Both directions insert or remove them right after the IP header, which
@@ -37,6 +38,10 @@ pub struct Conn {
     /// Datagrams copied to userspace since the connection started opening, which
     /// egress counts: past `MAX_PUNTS`, it drops them instead.
     pub punts: u32,
+    /// Segments copied to userspace in the second `second`, see `SECOND_SHIFT`, which
+    /// ingress counts: past `MAX_SEGMENTS`, it drops them instead.
+    pub second: u32,
+    pub segments: u32,
 }
 
 const STATE: i16 = 0;
@@ -44,7 +49,20 @@ const TCP_PORT: i16 = 4;
 const SND_NXT: i16 = 8;
 const RCV_NXT: i16 = 12;
 const PUNTS: i16 = 16;
+const SECOND: i16 = 20;
+const SEGMENTS: i16 = 24;
 pub const MAX_PUNTS: u32 = 8;
+/// Segments a connection hands userspace a second: it needs few, its probes, their
+/// answers, its end.
+pub const MAX_SEGMENTS: u32 = 8;
+/// Handshakes completed a second by one source, an IPv4 address or an IPv6 /64: a
+/// host needs one per attempt, a second apart. Their buffer stays for the others.
+pub const MAX_HANDSHAKES: u32 = 10;
+/// A second, near enough: 2^30 ns.
+pub const SECOND_SHIFT: i32 = 30;
+/// Cookies hold for the period of 2^36 ns, about 69 s, they were made in, and the
+/// next one.
+pub const COOKIE_SHIFT: i32 = 36;
 /// How far behind the next sequence number to send a segment's acknowledgment may be
 /// for its data to move the next one expected: 64 MiB, half a second at 1 Gbit/s.
 /// Only the peer knows what it got: anyone else, guessing, would set the number
@@ -56,9 +74,11 @@ pub const SYN_SENT: u32 = 1;
 pub const ESTABLISHED: u32 = 2;
 
 /// Values of the ports array, by port number. Its UDP datagrams leaving from a port
-/// with `SERVER`, or to one with `REMOTE`, may be a connection's.
+/// with `SERVER`, or to one with `REMOTE`, may be a connection's. Segments to a port
+/// with `LISTEN` that are no connection's get their answer from ingress.
 pub const SERVER: u32 = 1;
 pub const REMOTE: u32 = 2;
+pub const LISTEN: u32 = 4;
 
 /// For the ports array: segments arriving to TCP port `tcp` are datagrams for local
 /// UDP port `udp`.
@@ -69,8 +89,9 @@ pub fn delivers_to(udp: u16) -> u32 {
 /// What is copied to userspace: its kind, the length copied, then the packet from its
 /// IP header. `EVENT_FLOW`: a datagram of a connection not established, or to a
 /// remote from a port without one, up to `DATAGRAM` bytes. `EVENT_SEGMENT`: the
-/// headers of a segment that is not an established connection's data, up to
-/// `EVENT_DATA` bytes.
+/// headers of a segment of a connection that is not its data, up to `EVENT_DATA`
+/// bytes. `EVENT_HANDSHAKE`: the headers of a segment acknowledging a cookie, in a
+/// buffer of their own.
 #[repr(C)]
 pub struct Event {
     pub kind: u32,
@@ -80,6 +101,7 @@ pub struct Event {
 
 pub const EVENT_FLOW: u32 = 1;
 pub const EVENT_SEGMENT: u32 = 2;
+pub const EVENT_HANDSHAKE: u32 = 3;
 /// The largest IPv6 header, then the largest TCP one.
 pub const EVENT_DATA: usize = 104;
 /// A datagram as large as a standard Ethernet frame carries, and some.
@@ -100,31 +122,47 @@ pub enum Stat {
     Merged,
     /// Packets the kernel refused to resize.
     Failed,
+    /// Segments of a connection past `MAX_SEGMENTS` a second.
+    TooManySegments,
+    /// Handshakes of a source past `MAX_HANDSHAKES` a second.
+    TooManyHandshakes,
 }
 
-pub const STATS: u32 = Stat::Failed as u32 + 1;
+pub const STATS: u32 = Stat::TooManyHandshakes as u32 + 1;
 
-/// Descriptors of the maps, for the programs to load.
+/// Descriptors of the maps, for the programs to load. `secret` holds the cookies' key,
+/// two 64-bit words; `sources`, by source, the second and the handshakes counted in it.
 pub struct Maps {
     pub ports: i32,
     pub conns: i32,
     pub remotes: i32,
     pub events: i32,
+    pub handshakes: i32,
+    pub secret: i32,
+    pub sources: i32,
     pub stats: i32,
 }
 
 // Offsets in `struct __sk_buff`.
 const SKB_LEN: i16 = 0;
+const SKB_PKT_TYPE: i16 = 4;
 const SKB_PROTOCOL: i16 = 16;
+const SKB_IFINDEX: i16 = 40;
 const SKB_DATA: i16 = 76;
 const SKB_DATA_END: i16 = 80;
 const SKB_GSO_SEGS: i16 = 164;
+/// `skb->pkt_type` of a packet to this host's address on the link.
+const PACKET_HOST: i32 = 0;
 
 // Helpers.
 const MAP_LOOKUP_ELEM: i32 = 1;
+const MAP_UPDATE_ELEM: i32 = 2;
+const KTIME_GET_NS: i32 = 5;
 const SKB_STORE_BYTES: i32 = 9;
 const L4_CSUM_REPLACE: i32 = 11;
+const REDIRECT: i32 = 23;
 const SKB_LOAD_BYTES: i32 = 26;
+const SKB_CHANGE_TAIL: i32 = 38;
 const SKB_ADJUST_ROOM: i32 = 50;
 const RINGBUF_OUTPUT: i32 = 130;
 const RINGBUF_RESERVE: i32 = 131;
@@ -146,6 +184,14 @@ const ETH: i16 = 14;
 /// TCP header minus UDP header.
 const GROWTH: i32 = 12;
 
+// TCP flags.
+const TCP_FIN: i32 = 0x01;
+const TCP_SYN: i32 = 0x02;
+const TCP_RST: i32 = 0x04;
+const TCP_ACK: i32 = 0x10;
+/// The window scale of SYN-ACKs, as of userspace's SYNs: see `packet::build`.
+const WINDOW_SCALE: u8 = 14;
+
 // Stack slots, from the frame pointer.
 const IDX: i16 = -8;
 const KEY: i16 = -48;
@@ -156,6 +202,13 @@ const PORTS: i16 = -60;
 const SUM: i16 = -72;
 const HDR: i16 = -80;
 const EVENT: i16 = -192;
+/// What a cookie is the hash of: the remote then the local address, mapped to IPv6,
+/// the remote then the local port, in network order, then the period, 32 bits.
+const MSG: i16 = -240;
+const MSG_WORDS: i16 = 5;
+const PERIOD: i16 = MSG + 8 * MSG_WORDS - 4;
+/// What `sources` has for a source.
+const BUDGET: i16 = -248;
 
 /// A 16-bit field as it is in the packet, read as a native integer: values written
 /// to packets or compared with what they hold are given this way.
@@ -225,6 +278,14 @@ impl Family {
     /// Offset of the transport header.
     fn l4(self) -> i16 {
         ETH + self.header()
+    }
+
+    /// The largest segment SYN-ACKs say they take, as userspace's SYNs do.
+    fn mss(self) -> u16 {
+        match self {
+            Self::V4 => 1460,
+            Self::V6 => 1440,
+        }
     }
 }
 
@@ -302,28 +363,94 @@ impl<'a> Gen<'a> {
         a.load(Size::U32, R0, R0, 0);
     }
 
-    /// Completes the key, whose ports are in place, with the address at `addr` in the
-    /// IP header of the packet at `R2`; clobbers `R1`.
-    fn key_address(&mut self, family: Family, addr: i16) {
+    /// Writes the address at `addr` in the IP header of the packet at `R2` to the 16
+    /// bytes at `slot`, IPv4 mapped to IPv6; clobbers `R1`.
+    fn mapped(&mut self, family: Family, addr: i16, slot: i16) {
         let a = &mut self.asm;
         if family == Family::V4 {
-            a.store_imm(Size::U32, FP, KEY + 4, 0);
-            a.store_imm(Size::U32, FP, KEY + 8, 0);
-            a.store_imm(Size::U32, FP, KEY + 12, wire32([0, 0, 0xff, 0xff]));
+            a.store_imm(Size::U32, FP, slot, 0);
+            a.store_imm(Size::U32, FP, slot + 4, 0);
+            a.store_imm(Size::U32, FP, slot + 8, wire32([0, 0, 0xff, 0xff]));
         }
-        let first = KEY + 4 + 4 * (4 - family.words());
+        let first = slot + 4 * (4 - family.words());
         for word in 0..family.words() {
             a.load(Size::U32, R1, R2, ETH + addr + 4 * word);
             a.store(Size::U32, FP, first + 4 * word, R1);
         }
     }
 
-    /// `R0` = the lookup of the key in `map`; clobbers `R1`-`R5`.
-    fn lookup(&mut self, map: i32) {
+    /// `R0` = SipHash-2-4 of the `MSG_WORDS` words at `MSG`, keyed by the two at
+    /// `key`; clobbers `R1`, `R3`-`R5` and `R7`.
+    fn siphash(&mut self, key: Reg) {
+        let (v0, v1, v2, v3, m) = (R0, R1, R3, R4, R7);
+        let a = &mut self.asm;
+        a.load(Size::U64, v0, key, 0);
+        a.load(Size::U64, v1, key, 8);
+        a.mov(v2, v0);
+        a.mov(v3, v1);
+        for (v, constant) in [
+            (v0, 0x736f_6d65_7073_6575),
+            (v1, 0x646f_7261_6e64_6f6d),
+            (v2, 0x6c79_6765_6e65_7261),
+            (v3, 0x7465_6462_7974_6573),
+        ] {
+            a.mov64_imm(R5, constant);
+            a.xor(v, R5);
+        }
+        // The words, then the length in the last byte of a word of its own.
+        for word in 0..=MSG_WORDS {
+            let a = &mut self.asm;
+            if word < MSG_WORDS {
+                a.load(Size::U64, m, FP, MSG + 8 * word);
+            } else {
+                a.mov64_imm(m, (8 * MSG_WORDS as u64) << 56);
+            }
+            a.xor(v3, m);
+            self.sip_rounds(2);
+            self.asm.xor(v0, m);
+        }
+        self.asm.xor_imm(v2, 0xff);
+        self.sip_rounds(4);
+        let a = &mut self.asm;
+        a.xor(v0, v1);
+        a.xor(v0, v2);
+        a.xor(v0, v3);
+    }
+
+    /// `rounds` SipRounds of the state in `R0`, `R1`, `R3` and `R4`; clobbers `R5`.
+    fn sip_rounds(&mut self, rounds: usize) {
+        fn rotate(a: &mut Asm, v: Reg, bits: i32) {
+            a.mov(R5, v);
+            a.rsh_imm(R5, 64 - bits);
+            a.lsh_imm(v, bits);
+            a.or(v, R5);
+        }
+        let (v0, v1, v2, v3) = (R0, R1, R3, R4);
+        let a = &mut self.asm;
+        for _ in 0..rounds {
+            a.add(v0, v1);
+            rotate(a, v1, 13);
+            a.xor(v1, v0);
+            rotate(a, v0, 32);
+            a.add(v2, v3);
+            rotate(a, v3, 16);
+            a.xor(v3, v2);
+            a.add(v0, v3);
+            rotate(a, v3, 21);
+            a.xor(v3, v0);
+            a.add(v2, v1);
+            rotate(a, v1, 17);
+            a.xor(v1, v2);
+            rotate(a, v2, 32);
+        }
+    }
+
+    /// `R0` = the lookup in `map` of the key at `key`; clobbers `R1`-`R5`.
+    fn lookup(&mut self, map: i32, key: i16) {
         let a = &mut self.asm;
         a.load_map(R1, map);
         a.mov(R2, FP);
-        a.add_imm(R2, KEY.into());
+        a.add_imm(R2, key.into());
         a.call(MAP_LOOKUP_ELEM);
     }
 
@@ -446,12 +573,22 @@ impl<'a> Gen<'a> {
             a.add_imm(R3, (EVENT + 8).into());
             a.mov(R4, R8);
             a.call(SKB_LOAD_BYTES);
-            a.load_map(R1, self.maps.events);
-            a.mov(R2, FP);
-            a.add_imm(R2, EVENT.into());
-            a.mov_imm(R3, size_of::<Event>() as i32);
-            a.mov_imm(R4, 0);
-            a.call(RINGBUF_OUTPUT);
+            // Handshakes in a buffer of their own, which no flood of the others fills.
+            let output = |a: &mut Asm, map| {
+                a.load_map(R1, map);
+                a.mov(R2, FP);
+                a.add_imm(R2, EVENT.into());
+                a.mov_imm(R3, size_of::<Event>() as i32);
+                a.mov_imm(R4, 0);
+                a.call(RINGBUF_OUTPUT);
+            };
+            let (others, written) = (a.label(), a.label());
+            a.jump_if_imm(Cond::Ne, R9, EVENT_HANDSHAKE as i32, others);
+            output(a, self.maps.handshakes);
+            a.jump(written);
+            a.bind(others);
+            output(a, self.maps.events);
+            a.bind(written);
             a.jump_if_imm(Cond::Ne, R0, 0, lost);
         }
         self.asm.jump(drop);
@@ -507,8 +644,8 @@ fn egress_family(g: &mut Gen, family: Family, mtu: i32) {
     g.packet(l4 + 8, g.next);
     g.asm.store(Size::U16, FP, KEY, R8);
     g.asm.store(Size::U16, FP, KEY + 2, R9);
-    g.key_address(family, family.destination());
-    g.lookup(g.maps.conns);
+    g.mapped(family, family.destination(), KEY + 4);
+    g.lookup(g.maps.conns, KEY);
     g.asm.mov(R7, R0);
     g.asm.jump_if_imm(Cond::Eq, R7, 0, no_conn);
 
@@ -593,7 +730,7 @@ fn egress_family(g: &mut Gen, family: Family, mtu: i32) {
     let a = &mut g.asm;
     a.bind(no_conn);
     a.store_imm(Size::U16, FP, KEY, 0);
-    g.lookup(g.maps.remotes);
+    g.lookup(g.maps.remotes, KEY);
     let a = &mut g.asm;
     a.jump_if_imm(Cond::Eq, R0, 0, g.next);
     a.mov_imm(R9, EVENT_FLOW as i32);
@@ -690,8 +827,9 @@ fn tcp_header(g: &mut Gen, family: Family) {
     a.call(L4_CSUM_REPLACE);
 }
 
-/// Established connections' data segments become their UDP datagrams again; every
-/// other segment to their ports goes to userspace.
+/// Established connections' data segments become their UDP datagrams again; their
+/// other segments go to userspace, so many a second, and those of no connection get
+/// their answer here: see `stranger`.
 pub fn ingress(maps: &Maps) -> Vec<Insn> {
     let mut g = Gen::new(maps);
     let v6 = g.asm.label();
@@ -707,12 +845,14 @@ pub fn ingress(maps: &Maps) -> Vec<Insn> {
 fn ingress_family(g: &mut Gen, family: Family) {
     let l4 = family.l4();
     let a = &mut g.asm;
-    let (punt, merged, failed, acked) = (a.label(), a.label(), a.label(), a.label());
+    let (limited, unknown, merged, failed, acked) =
+        (a.label(), a.label(), a.label(), a.label(), a.label());
     g.packet(l4 + 20, g.next);
     g.ip(family, 6);
     g.asm.load(Size::U16, R1, R2, l4 + 2);
     g.port(R1);
     let a = &mut g.asm;
+    a.mov(R9, R0);
     a.mov(R8, R0);
     a.rsh_imm(R8, 16);
     a.jump_if_imm(Cond::Eq, R8, 0, g.next);
@@ -721,19 +861,19 @@ fn ingress_family(g: &mut Gen, family: Family) {
     a.store(Size::U16, FP, KEY, R8);
     a.load(Size::U16, R1, R2, l4);
     a.store(Size::U16, FP, KEY + 2, R1);
-    g.key_address(family, family.source());
-    g.lookup(g.maps.conns);
+    g.mapped(family, family.source(), KEY + 4);
+    g.lookup(g.maps.conns, KEY);
     let a = &mut g.asm;
     a.mov(R7, R0);
-    a.jump_if_imm(Cond::Eq, R7, 0, punt);
+    a.jump_if_imm(Cond::Eq, R7, 0, unknown);
     a.load(Size::U32, R1, R7, STATE);
-    a.jump_if_imm(Cond::Ne, R1, ESTABLISHED as i32, punt);
+    a.jump_if_imm(Cond::Ne, R1, ESTABLISHED as i32, limited);
     g.packet(l4 + 20, g.next);
     // Data offset 5, ACK, neither SYN, FIN nor RST.
     let a = &mut g.asm;
     a.load(Size::U16, R1, R2, l4 + 12);
     a.and_imm(R1, wire16([0xf0, 0x17]));
-    a.jump_if_imm(Cond::Ne, R1, wire16([0x50, 0x10]), punt);
+    a.jump_if_imm(Cond::Ne, R1, wire16([0x50, 0x10]), limited);
     if family == Family::V4 {
         a.load(Size::U16, R9, R2, ETH + 2);
         a.be(R9, 16);
@@ -743,7 +883,7 @@ fn ingress_family(g: &mut Gen, family: Family) {
         a.be(R9, 16);
         a.sub_imm(R9, 20);
     }
-    a.jump_if_imm(Cond::Sle, R9, 0, punt);
+    a.jump_if_imm(Cond::Sle, R9, 0, limited);
     a.store(Size::U32, FP, PLEN, R9);
     a.load(Size::U32, R1, R6, SKB_GSO_SEGS);
     a.jump_if_imm(Cond::Gt, R1, 1, merged);
@@ -847,12 +987,314 @@ fn ingress_family(g: &mut Gen, family: Family) {
     }
     g.asm.jump(g.next);
 
+    // The connection's other segments, for userspace: so many a second, which whoever
+    // guessed its ports and floods it cannot outdo.
     let a = &mut g.asm;
-    a.bind(punt);
+    let (counting, too_many) = (a.label(), a.label());
+    a.bind(limited);
+    a.call(KTIME_GET_NS);
+    a.rsh_imm(R0, SECOND_SHIFT);
+    a.load(Size::U32, R1, R7, SECOND);
+    a.jump32_if(Cond::Eq, R1, R0, counting);
+    a.store(Size::U32, R7, SECOND, R0);
+    a.store_imm(Size::U32, R7, SEGMENTS, 0);
+    a.bind(counting);
+    a.load(Size::U32, R1, R7, SEGMENTS);
+    a.add_imm(R1, 1);
+    a.store(Size::U32, R7, SEGMENTS, R1);
+    a.jump_if_imm(Cond::Gt, R1, MAX_SEGMENTS as i32, too_many);
     a.mov_imm(R9, EVENT_SEGMENT as i32);
     a.jump(g.punt);
-    a.bind(merged);
-    g.fail_with(Stat::Merged);
-    g.asm.bind(failed);
+
+    stranger(g, family, unknown);
+    for (label, stat) in [
+        (merged, Stat::Merged),
+        (failed, Stat::Failed),
+        (too_many, Stat::TooManySegments),
+    ] {
+        g.asm.bind(label);
+        g.fail_with(stat);
+    }
+}
+
+/// A segment of no connection, `R9` the ports array's value for its port. To a port
+/// not listening, it is dropped: a client's, its connection closed lately. To a
+/// listening one, and for this host, it gets the answer of a TCP listening with SYN
+/// cookies. A SYN gets a SYN-ACK whose sequence number is the cookie: SipHash of the
+/// addresses, the ports and the period, under the key of `secret`, its lowest bit the
+/// period's parity, which tells which one to hash again. A segment that acknowledges
+/// a cookie of this period or of the one before completes the handshake: it goes to
+/// userspace, which opens the connection, so many a second from one source. Anything
+/// else gets a reset, but resets.
+#[allow(clippy::too_many_lines)]
+fn stranger(g: &mut Gen, family: Family, at: Label) {
+    let l4 = family.l4();
+    let a = &mut g.asm;
+    let (hash, this_period, synack, rst, unacked, handshake, answer) = (
+        a.label(),
+        a.label(),
+        a.label(),
+        a.label(),
+        a.label(),
+        a.label(),
+        a.label(),
+    );
+    a.bind(at);
+    a.and_imm(R9, LISTEN as i32);
+    a.jump_if_imm(Cond::Eq, R9, 0, g.drop);
+    a.load(Size::U32, R1, R6, SKB_PKT_TYPE);
+    a.jump_if_imm(Cond::Ne, R1, PACKET_HOST, g.next);
+    // The period, and in R8 the key, before the packet is read again.
+    a.call(KTIME_GET_NS);
+    a.rsh_imm(R0, COOKIE_SHIFT);
+    a.store(Size::U32, FP, PERIOD, R0);
+    a.store_imm(Size::U32, FP, IDX, 0);
+    g.lookup(g.maps.secret, IDX);
+    let a = &mut g.asm;
+    a.jump_if_imm(Cond::Eq, R0, 0, g.drop);
+    a.mov(R8, R0);
+    g.packet(l4 + 20, g.next);
+    let a = &mut g.asm;
+    a.load(Size::U8, R9, R2, l4 + 13);
+    a.and_imm(R9, TCP_SYN | TCP_ACK | TCP_RST | TCP_FIN);
+    a.mov(R1, R9);
+    a.and_imm(R1, TCP_RST);
+    a.jump_if_imm(Cond::Ne, R1, 0, g.drop);
+    a.jump_if_imm(Cond::Eq, R9, TCP_SYN, hash);
+    a.jump_if_imm(Cond::Ne, R9, TCP_ACK, rst);
+
+    a.bind(hash);
+    g.mapped(family, family.source(), MSG);
+    g.mapped(family, family.destination(), MSG + 16);
+    let a = &mut g.asm;
+    a.load(Size::U16, R1, R2, l4);
+    a.store(Size::U16, FP, MSG + 32, R1);
+    a.load(Size::U16, R1, R2, l4 + 2);
+    a.store(Size::U16, FP, MSG + 34, R1);
+    // An acknowledged cookie whose parity is not this period's is of the one before.
+    a.jump_if_imm(Cond::Eq, R9, TCP_SYN, this_period);
+    a.load(Size::U32, R1, R2, l4 + 8);
+    a.be(R1, 32);
+    a.sub_imm(R1, 1);
+    a.load(Size::U32, R3, FP, PERIOD);
+    a.xor(R1, R3);
+    a.and_imm(R1, 1);
+    a.jump_if_imm(Cond::Eq, R1, 0, this_period);
+    a.sub_imm(R3, 1);
+    a.store(Size::U32, FP, PERIOD, R3);
+    a.bind(this_period);
+    g.siphash(R8);
+    let a = &mut g.asm;
+    a.and_imm(R0, -2);
+    a.load(Size::U32, R1, FP, PERIOD);
+    a.and_imm(R1, 1);
+    a.or(R0, R1);
+    a.jump_if_imm(Cond::Eq, R9, TCP_SYN, synack);
+    a.load(Size::U32, R5, R2, l4 + 8);
+    a.be(R5, 32);
+    a.sub_imm(R5, 1);
+    a.jump32_if(Cond::Eq, R5, R0, handshake);
+    a.jump(rst);
+
+    // R7 = the answer's TCP header length, R8 = its flags; its numbers on the stack.
+    a.bind(synack);
+    a.store(Size::U32, FP, SEQ, R0);
+    a.load(Size::U32, R1, R2, l4 + 4);
+    a.be(R1, 32);
+    a.add_imm(R1, 1);
+    a.store(Size::U32, FP, ACK, R1);
+    a.mov_imm(R7, 28);
+    a.mov_imm(R8, TCP_SYN | TCP_ACK);
+    a.jump(answer);
+
+    // The reset of a closed port: at the number acknowledged, or acknowledging the
+    // segment, its data and its SYN or FIN.
+    a.bind(rst);
+    a.mov_imm(R7, 20);
+    a.mov(R1, R9);
+    a.and_imm(R1, TCP_ACK);
+    a.jump_if_imm(Cond::Eq, R1, 0, unacked);
+    a.load(Size::U32, R1, R2, l4 + 8);
+    a.be(R1, 32);
+    a.store(Size::U32, FP, SEQ, R1);
+    a.store_imm(Size::U32, FP, ACK, 0);
+    a.mov_imm(R8, TCP_RST);
+    a.jump(answer);
+    a.bind(unacked);
+    if family == Family::V4 {
+        a.load(Size::U16, R1, R2, ETH + 2);
+        a.be(R1, 16);
+        a.sub_imm(R1, 20);
+    } else {
+        a.load(Size::U16, R1, R2, ETH + 4);
+        a.be(R1, 16);
+    }
+    a.load(Size::U8, R3, R2, l4 + 12);
+    a.rsh_imm(R3, 4);
+    a.lsh_imm(R3, 2);
+    a.sub(R1, R3);
+    let data_only = a.label();
+    a.mov(R3, R9);
+    a.and_imm(R3, TCP_SYN | TCP_FIN);
+    a.jump_if_imm(Cond::Eq, R3, 0, data_only);
+    a.add_imm(R1, 1);
+    a.bind(data_only);
+    a.load(Size::U32, R3, R2, l4 + 4);
+    a.be(R3, 32);
+    a.add(R1, R3);
+    a.store(Size::U32, FP, ACK, R1);
+    a.store_imm(Size::U32, FP, SEQ, 0);
+    a.mov_imm(R8, TCP_RST | TCP_ACK);
+    a.jump(answer);
+
+    // Counted against its source, the address hashed first, or for IPv6 its /64.
+    a.bind(handshake);
+    if family == Family::V6 {
+        a.store_imm(Size::U64, FP, MSG + 8, 0);
+    }
+    let (new, counting, counted, too_many) = (a.label(), a.label(), a.label(), a.label());
+    a.call(KTIME_GET_NS);
+    a.rsh_imm(R0, SECOND_SHIFT);
+    a.mov(R8, R0);
+    g.lookup(g.maps.sources, MSG);
+    let a = &mut g.asm;
+    a.jump_if_imm(Cond::Eq, R0, 0, new);
+    a.load(Size::U32, R1, R0, 0);
+    a.jump32_if(Cond::Eq, R1, R8, counting);
+    a.store(Size::U32, R0, 0, R8);
+    a.store_imm(Size::U32, R0, 4, 0);
+    a.bind(counting);
+    a.load(Size::U32, R1, R0, 4);
+    a.add_imm(R1, 1);
+    a.store(Size::U32, R0, 4, R1);
+    a.jump_if_imm(Cond::Gt, R1, MAX_HANDSHAKES as i32, too_many);
+    a.jump(counted);
+    a.bind(new);
+    a.store(Size::U32, FP, BUDGET, R8);
+    a.store_imm(Size::U32, FP, BUDGET + 4, 1);
+    a.load_map(R1, g.maps.sources);
+    a.mov(R2, FP);
+    a.add_imm(R2, MSG.into());
+    a.mov(R3, FP);
+    a.add_imm(R3, BUDGET.into());
+    a.mov_imm(R4, 0);
+    a.call(MAP_UPDATE_ELEM);
+    a.bind(counted);
+    a.mov_imm(R9, EVENT_HANDSHAKE as i32);
+    a.jump(g.punt);
+    a.bind(too_many);
+    g.fail_with(Stat::TooManyHandshakes);
+
+    answer_back(g, family, answer);
+}
+
+/// Turns the segment into the answer whose TCP header length is in `R7`, flags in `R8`
+/// and numbers on the stack, and sends it back where it came from.
+#[allow(clippy::too_many_lines)]
+fn answer_back(g: &mut Gen, family: Family, at: Label) {
+    let l4 = family.l4();
+    let a = &mut g.asm;
+    let (summed, failed) = (a.label(), a.label());
+    // Its headers only: whatever followed goes.
+    a.bind(at);
+    a.mov(R1, R6);
+    a.mov(R2, R7);
+    a.add_imm(R2, l4.into());
+    a.mov_imm(R3, 0);
+    a.call(SKB_CHANGE_TAIL);
+    a.jump_if_imm(Cond::Ne, R0, 0, failed);
+    g.packet(l4 + 20, g.drop);
+
+    // Addresses and ports swapped.
+    let a = &mut g.asm;
+    a.load(Size::U32, R1, R2, 0);
+    a.load(Size::U16, R3, R2, 4);
+    a.load(Size::U32, R4, R2, 6);
+    a.load(Size::U16, R5, R2, 10);
+    a.store(Size::U32, R2, 0, R4);
+    a.store(Size::U16, R2, 4, R5);
+    a.store(Size::U32, R2, 6, R1);
+    a.store(Size::U16, R2, 10, R3);
+    for word in 0..family.words() {
+        let (src, dst) = (
+            ETH + family.source() + 4 * word,
+            ETH + family.destination() + 4 * word,
+        );
+        a.load(Size::U32, R1, R2, src);
+        a.load(Size::U32, R3, R2, dst);
+        a.store(Size::U32, R2, src, R3);
+        a.store(Size::U32, R2, dst, R1);
+    }
+    a.load(Size::U16, R1, R2, l4);
+    a.load(Size::U16, R3, R2, l4 + 2);
+    a.store(Size::U16, R2, l4, R3);
+    a.store(Size::U16, R2, l4 + 2, R1);
+    // As userspace's segments: no identification, don't fragment, 64 hops.
+    a.mov(R1, R7);
+    if family == Family::V4 {
+        a.store_imm(Size::U8, R2, ETH + 1, 0);
+        a.add_imm(R1, 20);
+        a.be(R1, 16);
+        a.store(Size::U16, R2, ETH + 2, R1);
+        a.store_imm(Size::U32, R2, ETH + 4, wire32([0, 0, 0x40, 0]));
+        a.store_imm(Size::U8, R2, ETH + 8, 64);
+        g.ipv4_checksum();
+    } else {
+        a.store_imm(Size::U32, R2, ETH, wire32([0x60, 0, 0, 0]));
+        a.be(R1, 16);
+        a.store(Size::U16, R2, ETH + 4, R1);
+        a.store_imm(Size::U8, R2, ETH + 7, 64);
+    }
+    let a = &mut g.asm;
+    for (at, slot) in [(4, SEQ), (8, ACK)] {
+        a.load(Size::U32, R1, FP, slot);
+        a.be(R1, 32);
+        a.store(Size::U32, R2, l4 + at, R1);
+    }
+    a.mov(R1, R7);
+    a.lsh_imm(R1, 2);
+    a.store(Size::U8, R2, l4 + 12, R1);
+    a.store(Size::U8, R2, l4 + 13, R8);
+    a.store_imm(Size::U16, R2, l4 + 14, 0xffff);
+    a.store_imm(Size::U32, R2, l4 + 16, 0);
+
+    // As egress does, see `tcp_header`: the checksum field starts as the pseudo-header's
+    // sum, which the card or the kernel adds the rest to when the segment's checksum
+    // was left to them, and `bpf_l4_csum_replace` sets it right otherwise.
+    a.mov_imm(R9, wire16([0, 6]));
+    a.mov(R1, R7);
+    a.be(R1, 16);
+    a.add(R9, R1);
+    g.sum_addresses(family, R9);
+    let a = &mut g.asm;
+    a.mov(R3, R9);
+    g.fold(R3, R5);
+    g.asm.store(Size::U16, R2, l4 + 16, R3);
+    g.sum_words(R9, l4, 5);
+    // A SYN-ACK's options.
+    let a = &mut g.asm;
+    a.mov(R1, R8);
+    a.and_imm(R1, TCP_SYN);
+    a.jump_if_imm(Cond::Eq, R1, 0, summed);
+    g.packet(l4 + 28, g.drop);
+    let [high, low] = family.mss().to_be_bytes();
+    let a = &mut g.asm;
+    a.store_imm(Size::U32, R2, l4 + 20, wire32([2, 4, high, low]));
+    a.store_imm(Size::U32, R2, l4 + 24, wire32([1, 3, 3, WINDOW_SCALE]));
+    g.sum_words(R9, l4 + 20, 2);
+    g.asm.bind(summed);
+    g.fold(R9, R5);
+    let a = &mut g.asm;
+    a.mov(R1, R6);
+    a.mov_imm(R2, (l4 + 16).into());
+    a.mov_imm(R3, 0);
+    a.mov(R4, R9);
+    a.mov_imm(R5, 0);
+    a.call(L4_CSUM_REPLACE);
+    a.load(Size::U32, R1, R6, SKB_IFINDEX);
+    a.mov_imm(R2, 0);
+    a.call(REDIRECT);
+    a.exit();
+    a.bind(failed);
     g.fail_with(Stat::Failed);
 }

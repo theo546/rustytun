@@ -14,6 +14,8 @@ struct Fake {
     /// The payloads of the segments sent with data.
     data: Vec<(u32, Vec<u8>)>,
     random: u32,
+    /// That of every SYN-ACK of `ingress`, which a restart changes.
+    cookie: u32,
 }
 
 impl Fake {
@@ -27,6 +29,7 @@ impl Fake {
             sent: Vec::new(),
             data: Vec::new(),
             random,
+            cookie: random.wrapping_mul(0x0c00_c1e5),
         }
     }
 
@@ -129,6 +132,41 @@ fn whole(src: &str, dst: &str, payload: &[u8]) -> Vec<u8> {
     packet
 }
 
+/// What the ingress program does with `segment`, as `tunnel` sees it: hands over a
+/// connection's; of one of none to a listening port, answers a SYN, hands over the
+/// handshake an acknowledgment of the cookie completes, resets other acknowledgments
+/// in the tunnel's name; drops the others.
+fn ingress(tunnel: &mut Tunnel<Fake>, segment: &Segment, now: Instant) {
+    let port = segment.dst.port();
+    let packet = packet::build(segment, &[]);
+    let known = (tunnel.delivers.get(&port))
+        .is_some_and(|&udp| tunnel.kernel.conns.contains_key(&key(udp, segment.src)));
+    if known {
+        return tunnel.event(EVENT_SEGMENT, &packet, now);
+    }
+    if (tunnel.kernel.ports.get(&port)).is_none_or(|value| value & LISTEN == 0) {
+        return;
+    }
+    let reply = |seq, ack, flags| Segment {
+        src: segment.dst,
+        dst: segment.src,
+        seq,
+        ack,
+        flags,
+        len: 0,
+    };
+    let cookie = tunnel.kernel.cookie;
+    let answer = match segment.flags & (SYN | ACK | RST | FIN) {
+        SYN => reply(cookie, segment.seq.wrapping_add(1), SYN | ACK),
+        ACK if segment.ack == cookie.wrapping_add(1) => {
+            return tunnel.event(EVENT_HANDSHAKE, &packet, now);
+        }
+        flags if flags & (ACK | RST) == ACK => reply(segment.ack, 0, RST),
+        _ => return,
+    };
+    tunnel.kernel().sent.push(answer);
+}
+
 struct Pair {
     client: Tunnel<Fake>,
     server: Tunnel<Fake>,
@@ -142,8 +180,8 @@ impl Pair {
         client.listen.clear();
         server.remotes.clear();
         Self {
-            client: Tunnel::new(Fake::new(1), client, now).unwrap(),
-            server: Tunnel::new(Fake::new(2), server, now).unwrap(),
+            client: Tunnel::new(Fake::new(1), client).unwrap(),
+            server: Tunnel::new(Fake::new(2), server).unwrap(),
             now,
         }
     }
@@ -158,12 +196,10 @@ impl Pair {
             }
             count += to_server.len() + to_client.len();
             for segment in to_server {
-                self.server
-                    .event(EVENT_SEGMENT, &packet::build(&segment, &[]), self.now);
+                ingress(&mut self.server, &segment, self.now);
             }
             for segment in to_client {
-                self.client
-                    .event(EVENT_SEGMENT, &packet::build(&segment, &[]), self.now);
+                ingress(&mut self.client, &segment, self.now);
             }
         }
     }
@@ -222,7 +258,10 @@ fn the_handshake_establishes_both_ends() {
         SERVER,
         "the listening UDP port"
     );
-    assert_eq!(pair.server.kernel().ports[&1337], prog::delivers_to(51820));
+    assert_eq!(
+        pair.server.kernel().ports[&1337],
+        prog::delivers_to(51820) | LISTEN
+    );
 }
 
 #[test]
@@ -292,8 +331,7 @@ fn a_silent_server_gets_a_new_connection() {
     assert_eq!(pair.client_conn().state, SYN_SENT);
     // The server forgot the first one meanwhile, and takes the new one.
     assert!(pair.server_conn().is_none());
-    pair.server
-        .event(EVENT_SEGMENT, &packet::build(&sent[1], &[]), pair.now);
+    ingress(&mut pair.server, &sent[1], pair.now);
     pair.exchange();
     assert_eq!(pair.client_conn().state, ESTABLISHED);
     assert_eq!(pair.server_conn().unwrap().state, ESTABLISHED);
@@ -386,7 +424,7 @@ fn servers_end_connections_at_their_sequence_number_only() {
 fn a_restarted_server_resets_the_old_connection() {
     let mut pair = Pair::new();
     pair.connect();
-    pair.server = Tunnel::new(Fake::new(3), config(), pair.now).unwrap();
+    pair.server = Tunnel::new(Fake::new(3), config()).unwrap();
     // The client's data reaches a server that knows nothing of it.
     let conn = pair.client_conn();
     let data = Segment {
@@ -397,8 +435,7 @@ fn a_restarted_server_resets_the_old_connection() {
         flags: ACK,
         len: 100,
     };
-    pair.server
-        .event(EVENT_SEGMENT, &packet::build(&data, &[]), pair.now);
+    ingress(&mut pair.server, &data, pair.now);
     let rst = pair.server.kernel().sent[0].clone();
     assert_eq!((rst.flags, rst.seq), (RST, conn.rcv_nxt));
     pair.exchange();
@@ -424,45 +461,6 @@ fn servers_forget_silent_clients() {
     assert!(pair.server_conn().is_none());
 }
 
-#[test]
-fn cookies_are_checked() {
-    let mut pair = Pair::new();
-    let ack = Segment {
-        src: "192.0.2.1:5000".parse().unwrap(),
-        dst: SERVER_ADDR.parse().unwrap(),
-        seq: 1,
-        ack: 12345,
-        flags: ACK,
-        len: 0,
-    };
-    pair.server
-        .event(EVENT_SEGMENT, &packet::build(&ack, &[]), pair.now);
-    assert!(pair.server_conn().is_none());
-    let rst = pair.server.kernel().take();
-    assert_eq!((rst[0].flags, rst[0].seq), (RST, 12345));
-    // A cookie holds for the period after its own, not longer.
-    let syn = Segment {
-        flags: SYN,
-        ack: 0,
-        ..ack.clone()
-    };
-    pair.server
-        .event(EVENT_SEGMENT, &packet::build(&syn, &[]), pair.now);
-    let cookie = pair.server.kernel().take()[0].seq;
-    let late = Segment {
-        ack: cookie.wrapping_add(1),
-        ..ack
-    };
-    pair.now += Duration::from_secs(2 * COOKIE_PERIOD);
-    pair.server
-        .event(EVENT_SEGMENT, &packet::build(&late, &[]), pair.now);
-    assert!(pair.server_conn().is_none());
-    pair.now -= Duration::from_secs(COOKIE_PERIOD);
-    pair.server
-        .event(EVENT_SEGMENT, &packet::build(&late, &[]), pair.now);
-    assert!(pair.server_conn().is_some());
-}
-
 /// A segment from `src` to the server's listening port.
 fn to_server(src: &str, flags: u8) -> Segment {
     let src: SocketAddr = src.parse().unwrap();
@@ -481,58 +479,12 @@ fn to_server(src: &str, flags: u8) -> Segment {
     }
 }
 
-/// SYNs from 100 ports of `host`, and how many the server answered.
-fn syns(pair: &mut Pair, host: &str) -> usize {
-    for port in 1000..1100 {
-        let syn = to_server(&format!("{host}:{port}"), SYN);
-        pair.server
-            .event(EVENT_SEGMENT, &packet::build(&syn, &[]), pair.now);
-    }
-    pair.server.kernel().take().len()
-}
-
-/// Completes a handshake from `src` with a cookie got earlier, and says how the
-/// server answered.
+/// Completes a handshake from `src`, and says how the server answered.
 fn handshake(pair: &mut Pair, src: &str) -> u8 {
     let mut ack = to_server(src, ACK);
-    ack.ack = pair.server.cookie(&ack, 0).wrapping_add(1);
-    pair.server
-        .event(EVENT_SEGMENT, &packet::build(&ack, &[]), pair.now);
+    ack.ack = pair.server.kernel().cookie.wrapping_add(1);
+    ingress(&mut pair.server, &ack, pair.now);
     pair.server.kernel().take()[0].flags
-}
-
-#[test]
-fn answers_to_strangers_are_limited() {
-    let mut pair = Pair::new();
-    for host in 0..ANSWERS as u32 + 1000 {
-        let syn = to_server(&format!("198.18.{}.{}:1000", host >> 8, host & 255), SYN);
-        pair.server
-            .event(EVENT_SEGMENT, &packet::build(&syn, &[]), pair.now);
-    }
-    assert_eq!(pair.server.kernel().take().len(), ANSWERS as usize);
-    // The sources not answered are not kept either.
-    assert_eq!(pair.server.sources.len(), ANSWERS as usize);
-    // A thousandth of a second brings 10 more, here to one source.
-    pair.now += Duration::from_millis(1);
-    assert_eq!(syns(&mut pair, "192.0.2.2"), SOURCE_ANSWERS as usize);
-    assert_eq!(syns(&mut pair, "192.0.2.3"), 0);
-}
-
-#[test]
-fn one_source_gets_its_share_of_answers() {
-    let mut pair = Pair::new();
-    assert_eq!(syns(&mut pair, "192.0.2.1"), SOURCE_ANSWERS as usize);
-    assert_eq!(syns(&mut pair, "192.0.2.1"), 0);
-    assert_eq!(syns(&mut pair, "192.0.2.2"), SOURCE_ANSWERS as usize);
-    // An IPv6 source is a /64.
-    assert_eq!(syns(&mut pair, "[2001:db8::1]"), SOURCE_ANSWERS as usize);
-    assert_eq!(syns(&mut pair, "[2001:db8::2]"), 0);
-    assert_eq!(
-        syns(&mut pair, "[2001:db8:0:1::1]"),
-        SOURCE_ANSWERS as usize
-    );
-    pair.now += Duration::from_secs(1);
-    assert_eq!(syns(&mut pair, "192.0.2.1"), SOURCE_ANSWERS as usize);
 }
 
 #[test]
@@ -553,6 +505,12 @@ fn one_source_keeps_so_many_connections() {
         .event(EVENT_SEGMENT, &packet::build(&rst, &[]), pair.now);
     assert_eq!(handshake(&mut pair, "192.0.2.1:2000"), ACK);
     assert_eq!(pair.server.kernel().conns.len(), SOURCE_CONNS as usize + 1);
+    // An IPv6 source is a /64.
+    for port in 0..SOURCE_CONNS {
+        handshake(&mut pair, &format!("[2001:db8::1]:{}", 1000 + port));
+    }
+    assert_eq!(handshake(&mut pair, "[2001:db8::2]:1000"), RST);
+    assert_eq!(handshake(&mut pair, "[2001:db8:0:1::1]:1000"), ACK);
     // Silent, they are forgotten, and their sources with them.
     pair.after(15);
     assert!(pair.server.kernel().conns.is_empty());
@@ -587,7 +545,7 @@ fn ipv6_connects_too() {
     let mut config = config();
     config.remotes = vec!["[2001:db8::7]:1337".parse().unwrap()];
     let now = Instant::now();
-    let mut client = Tunnel::new(Fake::new(1), config, now).unwrap();
+    let mut client = Tunnel::new(Fake::new(1), config).unwrap();
     let mut packet = vec![0x60, 0, 0, 0, 0, 108, 17, 64];
     packet.extend(
         "2001:db8::1"

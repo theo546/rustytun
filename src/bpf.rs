@@ -24,6 +24,7 @@ const LINK_CREATE: u32 = 28;
 const MAP_TYPE_HASH: u32 = 1;
 const MAP_TYPE_ARRAY: u32 = 2;
 const MAP_TYPE_PERCPU_ARRAY: u32 = 6;
+const MAP_TYPE_LRU_HASH: u32 = 9;
 const MAP_TYPE_RINGBUF: u32 = 27;
 const PROG_TYPE_SCHED_CLS: u32 = 3;
 pub const TCX_INGRESS: u32 = 46;
@@ -79,6 +80,17 @@ impl Map {
     pub fn hash<K, V>(name: &str, max_entries: u32) -> io::Result<Self> {
         Self::new(
             MAP_TYPE_HASH,
+            name,
+            size_of::<K>(),
+            size_of::<V>(),
+            max_entries,
+        )
+    }
+
+    /// A hash whose least recently used entries make room for new ones.
+    pub fn lru<K, V>(name: &str, max_entries: u32) -> io::Result<Self> {
+        Self::new(
+            MAP_TYPE_LRU_HASH,
             name,
             size_of::<K>(),
             size_of::<V>(),

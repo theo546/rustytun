@@ -1,22 +1,28 @@
 //! The programs, run by the kernel on packets made up here. Loading them takes
 //! `CAP_BPF` and `CAP_NET_ADMIN`: without, these tests say so and pass.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use super::*;
 use bpf::prog::{
-    ESTABLISHED, EVENT_FLOW, EVENT_SEGMENT, MAX_PUNTS, REMOTE, SERVER, SYN_SENT, WINDOW,
+    COOKIE_SHIFT, ESTABLISHED, EVENT_FLOW, EVENT_HANDSHAKE, EVENT_SEGMENT, LISTEN, MAX_HANDSHAKES,
+    MAX_PUNTS, MAX_SEGMENTS, REMOTE, SECOND_SHIFT, SERVER, SYN_SENT, WINDOW,
 };
+use packet::{ACK, FIN, PSH, RST, SYN, Segment};
 use tunnel::key;
 
 const NEXT: i32 = -1;
 const DROP: i32 = 2;
+const REDIRECT: i32 = 7;
+/// The cookies' key in these tests: that of SipHash's paper, the bytes 0 to 15.
+const KEY: [u64; 2] = [0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908];
 
 struct Rig {
     ports: Map,
     conns: Map,
     remotes: Map,
     events: RingBuf,
+    handshakes: RingBuf,
     stats: Map,
     egress: Program,
     ingress: Program,
@@ -34,12 +40,19 @@ impl Rig {
         let conns = Map::hash::<Key, Conn>("rt_conns", 16).unwrap();
         let remotes = Map::hash::<Key, u8>("rt_remotes", 16).unwrap();
         let events = RingBuf::new("rt_events", 1 << 16).unwrap();
+        let handshakes = RingBuf::new("rt_handshakes", 1 << 16).unwrap();
+        let secret = Map::array::<[u64; 2]>("rt_secret", 1).unwrap();
+        secret.insert(&0u32, &KEY).unwrap();
+        let sources = Map::lru::<[u8; 16], [u32; 2]>("rt_sources", 64).unwrap();
         let stats = Map::counters("rt_stats", prog::STATS).unwrap();
         let maps = prog::Maps {
             ports: ports.fd(),
             conns: conns.fd(),
             remotes: remotes.fd(),
             events: events.fd(),
+            handshakes: handshakes.fd(),
+            secret: secret.fd(),
+            sources: sources.fd(),
             stats: stats.fd(),
         };
         let egress = Program::load("rt_egress", &prog::egress(&maps, 1500))
@@ -51,6 +64,7 @@ impl Rig {
             conns,
             remotes,
             events,
+            handshakes,
             stats,
             egress,
             ingress,
@@ -58,13 +72,36 @@ impl Rig {
     }
 
     fn events(&self) -> Vec<(u32, Vec<u8>)> {
+        Self::drain(&self.events)
+    }
+
+    fn handshakes(&self) -> Vec<(u32, Vec<u8>)> {
+        Self::drain(&self.handshakes)
+    }
+
+    fn drain(ring: &RingBuf) -> Vec<(u32, Vec<u8>)> {
         let mut found = Vec::new();
-        self.events.drain(|record| {
+        ring.drain(|record| {
             let kind = u32::from_ne_bytes(record[..4].try_into().unwrap());
             let len = u32::from_ne_bytes(record[4..8].try_into().unwrap()) as usize;
             found.push((kind, record[8..8 + len].to_vec()));
         });
         found
+    }
+
+    /// A server's: TCP port 1337 accepts connections for UDP port 51820.
+    fn listening() -> Option<Self> {
+        let rig = Self::new()?;
+        rig.ports.insert(&51820u32, &SERVER).unwrap();
+        let value = prog::delivers_to(51820) | LISTEN;
+        rig.ports.insert(&1337u32, &value).unwrap();
+        Some(rig)
+    }
+
+    /// The ingress program's verdict on `frame`, and what it made of it.
+    fn ingress(&self, frame: &[u8]) -> (i32, Vec<u8>) {
+        let mut packet = frame.to_vec();
+        (self.ingress.run(&mut packet).unwrap(), packet)
     }
 
     fn stat(&self, stat: Stat) -> u64 {
@@ -201,10 +238,9 @@ fn datagrams_become_segments_and_back() {
         let conn = |snd, rcv| Conn {
             state: ESTABLISHED,
             tcp_port: 1337u16.to_be_bytes(),
-            pad: 0,
             snd_nxt: snd,
             rcv_nxt: rcv,
-            punts: 0,
+            ..Conn::default()
         };
         let current = || rig.conns.get::<_, Conn>(&key).unwrap().unwrap();
         for len in [1, 2, 3, 100, 1271, 1400] {
@@ -274,10 +310,9 @@ fn only_data_acknowledging_what_was_sent_moves_the_numbers() {
     let conn = |snd, rcv| Conn {
         state: ESTABLISHED,
         tcp_port: 1337u16.to_be_bytes(),
-        pad: 0,
         snd_nxt: snd,
         rcv_nxt: rcv,
-        punts: 0,
+        ..Conn::default()
     };
     // 100 bytes from 1000, acknowledging 5000, come back to this same end.
     rig.conns.insert(&key, &conn(1000, 5000)).unwrap();
@@ -354,10 +389,8 @@ fn what_is_not_data_goes_to_userspace() {
     let conn = Conn {
         state: SYN_SENT,
         tcp_port: 50000u16.to_be_bytes(),
-        pad: 0,
         snd_nxt: 1,
-        rcv_nxt: 0,
-        punts: 0,
+        ..Conn::default()
     };
     rig.conns.insert(&key(51820, peer), &conn).unwrap();
     for _ in 0..10 {
@@ -388,4 +421,369 @@ fn what_is_not_data_goes_to_userspace() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0, EVENT_SEGMENT);
     assert_eq!(packet::tcp(&events[0].1), Some(synack));
+}
+
+const LISTENING_V4: &str = "192.0.2.1:1337";
+const LISTENING_V6: &str = "[2001:db8::1]:1337";
+
+/// Nanoseconds on the clock the programs read.
+fn monotonic() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is valid for the call.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+
+/// Waits, if `shift`'s period on that clock ends within `margin`, for the next one,
+/// and returns it: what a test asks of the programs then falls within it.
+fn within(shift: i32, margin: Duration) -> u64 {
+    let length = 1u64 << shift;
+    let left = length - monotonic() % length;
+    if u128::from(left) < margin.as_nanos() {
+        std::thread::sleep(Duration::from_nanos(left));
+    }
+    monotonic() >> shift
+}
+
+/// The cookies' period, a second from its end at least.
+fn period() -> u64 {
+    within(COOKIE_SHIFT, Duration::from_secs(1))
+}
+
+/// SipHash-2-4 keyed by `KEY`, as the standard library has it.
+#[allow(deprecated)]
+fn siphash(message: &[u8]) -> u64 {
+    use std::hash::{Hasher, SipHasher};
+    let mut hasher = SipHasher::new_with_keys(KEY[0], KEY[1]);
+    hasher.write(message);
+    hasher.finish()
+}
+
+/// The cookie of a SYN from `remote` to `local` in `period`, whose parity it ends in.
+fn cookie(remote: SocketAddr, local: SocketAddr, period: u64) -> u32 {
+    let mut message = Vec::new();
+    message.extend(key(0, remote).remote);
+    message.extend(key(0, local).remote);
+    message.extend(remote.port().to_be_bytes());
+    message.extend(local.port().to_be_bytes());
+    message.extend((period as u32).to_ne_bytes());
+    siphash(&message) as u32 & !1 | period as u32 & 1
+}
+
+/// `segment`, its TCP header with `options`, carrying `data`, as a frame to this host:
+/// the device of test runs, loopback, has the address 0.
+fn tcp(segment: &Segment, options: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut l4 = Vec::new();
+    l4.extend(segment.src.port().to_be_bytes());
+    l4.extend(segment.dst.port().to_be_bytes());
+    l4.extend(segment.seq.to_be_bytes());
+    l4.extend(segment.ack.to_be_bytes());
+    l4.extend([(((20 + options.len()) / 4) << 4) as u8, segment.flags]);
+    l4.extend([0x72, 0x10, 0, 0, 0, 0]);
+    l4.extend(options);
+    l4.extend(data);
+    let mut packet = frame(segment.src.ip(), segment.dst.ip(), 6, l4, Some(16));
+    packet[..6].fill(0);
+    packet
+}
+
+/// The answer `got` to `sent`, which must go back where `sent` came from, the segment
+/// as userspace builds it, with the IPv4 checksum it leaves to the kernel.
+fn answered(sent: &[u8], got: &[u8]) -> Segment {
+    assert_eq!((&got[..6], &got[6..12]), (&sent[6..12], &sent[..6]));
+    let (header, ..) = ip(got);
+    let segment = packet::tcp(&got[14..]).expect("a segment");
+    let mut built = packet::build(&segment, &[]);
+    if header == 20 {
+        built[10..12].copy_from_slice(&got[24..26]);
+    }
+    assert_eq!(&got[14..], &built[..], "{segment:?}");
+    segment
+}
+
+/// Pairs of a listening address and a peer, IPv4 then IPv6.
+fn ends() -> [(SocketAddr, SocketAddr); 2] {
+    [(LISTENING_V4, PEER_V4), (LISTENING_V6, PEER_V6)]
+        .map(|(local, peer)| (local.parse().unwrap(), peer.parse().unwrap()))
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "system calls")]
+fn syns_get_their_cookie_back() {
+    let Some(rig) = Rig::listening() else { return };
+    // Whatever the SYN's options, Linux's with timestamps among them, and its data.
+    let linux = [
+        2, 4, 5, 180, 4, 2, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 3, 7,
+    ];
+    for (local, peer) in ends() {
+        for (options, data) in [
+            (&[][..], &[][..]),
+            (&[2, 4, 5, 180, 1, 3, 3, 14][..], &[][..]),
+            (&linux[..], &b"fast open"[..]),
+        ] {
+            let syn = Segment {
+                src: peer,
+                dst: local,
+                seq: u32::MAX,
+                ack: 0,
+                flags: SYN,
+                len: 0,
+            };
+            let period = period();
+            let sent = tcp(&syn, options, data);
+            let (verdict, got) = rig.ingress(&sent);
+            assert_eq!(verdict, REDIRECT);
+            let synack = answered(&sent, &got);
+            assert_eq!(
+                (synack.seq, synack.ack, synack.flags),
+                (cookie(peer, local, period), 0, SYN | ACK)
+            );
+        }
+    }
+    assert_eq!((rig.events(), rig.handshakes()), (vec![], vec![]));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "system calls")]
+fn cookies_are_siphash() {
+    assert_eq!(
+        siphash(&(0..15).collect::<Vec<u8>>()),
+        0xa129_ca61_49be_45e5,
+        "the paper's"
+    );
+    let Some(rig) = Rig::listening() else { return };
+    let mut random = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        random
+    };
+    for n in 0..1000 {
+        let (local, remote): (IpAddr, IpAddr) = if n % 2 == 0 {
+            (
+                Ipv4Addr::from_bits(next() as u32).into(),
+                Ipv4Addr::from_bits(next() as u32).into(),
+            )
+        } else {
+            let mut wide = || u128::from(next()) << 64 | u128::from(next());
+            (
+                Ipv6Addr::from_bits(wide()).into(),
+                Ipv6Addr::from_bits(wide()).into(),
+            )
+        };
+        let (local, remote) = (
+            SocketAddr::new(local, 1337),
+            SocketAddr::new(remote, next() as u16),
+        );
+        let syn = Segment {
+            src: remote,
+            dst: local,
+            seq: next() as u32,
+            ack: 0,
+            flags: SYN,
+            len: 0,
+        };
+        let period = period();
+        let (verdict, got) = rig.ingress(&tcp(&syn, &[], &[]));
+        assert_eq!(verdict, REDIRECT);
+        let synack = packet::tcp(&got[14..]).unwrap();
+        assert_eq!(synack.seq, cookie(remote, local, period), "{syn:?}");
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "system calls")]
+fn acknowledged_cookies_complete_handshakes() {
+    let Some(rig) = Rig::listening() else { return };
+    for (local, peer) in ends() {
+        let period = period();
+        // Of this period or the one before, not older, nor of the next.
+        for (port, at, valid) in [
+            (1, period, true),
+            (2, period - 1, true),
+            (3, period - 2, false),
+            (4, period + 1, false),
+        ] {
+            let src = SocketAddr::new(peer.ip(), port);
+            let ack = Segment {
+                src,
+                dst: local,
+                seq: 7,
+                ack: cookie(src, local, at).wrapping_add(1),
+                flags: ACK,
+                len: 0,
+            };
+            let sent = tcp(&ack, &[], &[]);
+            let (verdict, got) = rig.ingress(&sent);
+            if valid {
+                assert_eq!(verdict, DROP);
+                let handshakes = rig.handshakes();
+                assert_eq!(handshakes.len(), 1);
+                assert_eq!(handshakes[0].0, EVENT_HANDSHAKE);
+                assert_eq!(packet::tcp(&handshakes[0].1), Some(ack));
+            } else {
+                assert_eq!(verdict, REDIRECT);
+                let rst = answered(&sent, &got);
+                assert_eq!((rst.seq, rst.ack, rst.flags), (ack.ack, 0, RST));
+            }
+        }
+        // The first data acknowledging the cookie complete it too, when the ACK was
+        // lost; a FIN does not.
+        for (port, flags, data, valid) in [
+            (5, ACK | PSH, &b"data"[..], true),
+            (6, ACK | FIN, &[][..], false),
+        ] {
+            let src = SocketAddr::new(peer.ip(), port);
+            let segment = Segment {
+                src,
+                dst: local,
+                seq: 7,
+                ack: cookie(src, local, period).wrapping_add(1),
+                flags,
+                len: data.len(),
+            };
+            let (verdict, _) = rig.ingress(&tcp(&segment, &[], data));
+            let handshakes = rig.handshakes();
+            assert_eq!(
+                (verdict, handshakes.len()),
+                if valid { (DROP, 1) } else { (REDIRECT, 0) }
+            );
+            if valid {
+                assert_eq!(packet::tcp(&handshakes[0].1), Some(segment));
+            }
+        }
+    }
+    assert_eq!(rig.events(), []);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "system calls")]
+fn strangers_get_resets() {
+    let Some(rig) = Rig::listening() else { return };
+    for (local, peer) in ends() {
+        let segment = |flags, seq, ack| Segment {
+            src: peer,
+            dst: local,
+            seq,
+            ack,
+            flags,
+            len: 0,
+        };
+        for (sent, data, (flags, seq, ack)) in [
+            // At the number acknowledged.
+            (segment(ACK, 5, 77), &[][..], (RST, 77, 0)),
+            (segment(SYN | ACK, 5, 77), &[], (RST, 77, 0)),
+            (segment(ACK | PSH, 5, 77), b"data", (RST, 77, 0)),
+            // Acknowledging the segment, its data, its FIN or SYN.
+            (segment(FIN, 5, 0), b"data", (RST | ACK, 0, 10)),
+            (segment(0, u32::MAX, 0), b"data", (RST | ACK, 0, 3)),
+            (segment(SYN | FIN, 5, 0), &[], (RST | ACK, 0, 6)),
+        ] {
+            let frame = tcp(&sent, &[], data);
+            let (verdict, got) = rig.ingress(&frame);
+            assert_eq!(verdict, REDIRECT, "{sent:?}");
+            let rst = answered(&frame, &got);
+            assert_eq!((rst.flags, rst.seq, rst.ack), (flags, seq, ack), "{sent:?}");
+        }
+        // Resets get none.
+        for flags in [RST, RST | ACK] {
+            let (verdict, _) = rig.ingress(&tcp(&segment(flags, 5, 77), &[], &[]));
+            assert_eq!(verdict, DROP);
+        }
+        // To a client's port, of no connection: userspace closed it.
+        rig.ports
+            .insert(&40001u32, &prog::delivers_to(51820))
+            .unwrap();
+        let to_client = Segment {
+            dst: SocketAddr::new(local.ip(), 40001),
+            ..segment(SYN, 5, 0)
+        };
+        assert_eq!(rig.ingress(&tcp(&to_client, &[], &[])).0, DROP);
+        // To another host on the link: the kernel's.
+        let mut other = tcp(&segment(SYN, 5, 0), &[], &[]);
+        other[..6].copy_from_slice(&[2, 0, 0, 0, 0, 9]);
+        assert_eq!(rig.ingress(&other), (NEXT, other));
+    }
+    assert_eq!((rig.events(), rig.handshakes()), (vec![], vec![]));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "system calls")]
+fn a_source_completes_so_many_handshakes_a_second() {
+    let Some(rig) = Rig::listening() else { return };
+    let period = period();
+    within(SECOND_SHIFT, Duration::from_millis(100));
+    let handshake = |peer: &str| {
+        let peer: SocketAddr = peer.parse().unwrap();
+        let local = ends()[usize::from(peer.is_ipv6())].0;
+        let ack = Segment {
+            src: peer,
+            dst: local,
+            seq: 1,
+            ack: cookie(peer, local, period).wrapping_add(1),
+            flags: ACK,
+            len: 0,
+        };
+        assert_eq!(rig.ingress(&tcp(&ack, &[], &[])).0, DROP);
+        rig.handshakes().len() == 1
+    };
+    for port in 0..MAX_HANDSHAKES {
+        assert!(handshake(&format!("192.0.2.9:{}", 1000 + port)));
+    }
+    assert!(!handshake("192.0.2.9:2000"));
+    assert!(handshake("192.0.2.10:2000"));
+    // An IPv6 source is a /64.
+    for port in 0..MAX_HANDSHAKES {
+        assert!(handshake(&format!("[2001:db8:1::1]:{}", 1000 + port)));
+    }
+    assert!(!handshake("[2001:db8:1::2]:2000"));
+    assert!(handshake("[2001:db8:1:1::1]:2000"));
+    assert_eq!(rig.stat(Stat::TooManyHandshakes), 2);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "system calls")]
+fn a_connection_sends_userspace_so_many_segments_a_second() {
+    let Some(rig) = Rig::listening() else { return };
+    let (local, peer) = ends()[0];
+    let conn = Conn {
+        state: ESTABLISHED,
+        tcp_port: 1337u16.to_be_bytes(),
+        snd_nxt: 1000,
+        rcv_nxt: 5000,
+        ..Conn::default()
+    };
+    rig.conns.insert(&key(51820, peer), &conn).unwrap();
+    within(SECOND_SHIFT, Duration::from_millis(100));
+    let probe = Segment {
+        src: peer,
+        dst: local,
+        seq: 4999,
+        ack: 1000,
+        flags: ACK,
+        len: 0,
+    };
+    for _ in 0..MAX_SEGMENTS + 4 {
+        assert_eq!(rig.ingress(&tcp(&probe, &[], &[])).0, DROP);
+    }
+    let events = rig.events();
+    assert_eq!(events.len(), MAX_SEGMENTS as usize);
+    for (kind, data) in events {
+        assert_eq!(
+            (kind, packet::tcp(&data)),
+            (EVENT_SEGMENT, Some(probe.clone()))
+        );
+    }
+    assert_eq!(rig.stat(Stat::TooManySegments), 4);
+    // Its data still arrive.
+    let data = Segment {
+        seq: 5000,
+        len: 8,
+        ..probe
+    };
+    assert_eq!(rig.ingress(&tcp(&data, &[], b"datagram")).0, NEXT);
 }

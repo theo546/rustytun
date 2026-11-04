@@ -66,6 +66,7 @@ const K: u8 = 0x00;
 const X: u8 = 0x08;
 const ADD: u8 = 0x00;
 const SUB: u8 = 0x10;
+const OR: u8 = 0x40;
 const AND: u8 = 0x50;
 const LSH: u8 = 0x60;
 const RSH: u8 = 0x70;
@@ -115,6 +116,12 @@ impl Asm {
         self.emit(ALU64 | MOV | K, dst, R0, 0, imm);
     }
 
+    /// A 64-bit constant, in two instructions.
+    pub fn mov64_imm(&mut self, dst: Reg, imm: u64) {
+        self.emit(LD | IMM_DW, dst, R0, 0, imm as i32);
+        self.emit(0, R0, R0, 0, (imm >> 32) as i32);
+    }
+
     pub fn add(&mut self, dst: Reg, src: Reg) {
         self.emit(ALU64 | ADD | X, dst, src, 0, 0);
     }
@@ -131,6 +138,10 @@ impl Asm {
         self.emit(ALU64 | SUB | K, dst, R0, 0, imm);
     }
 
+    pub fn or(&mut self, dst: Reg, src: Reg) {
+        self.emit(ALU64 | OR | X, dst, src, 0, 0);
+    }
+
     pub fn and_imm(&mut self, dst: Reg, imm: i32) {
         self.emit(ALU64 | AND | K, dst, R0, 0, imm);
     }
@@ -141,6 +152,10 @@ impl Asm {
 
     pub fn rsh_imm(&mut self, dst: Reg, imm: i32) {
         self.emit(ALU64 | RSH | K, dst, R0, 0, imm);
+    }
+
+    pub fn xor(&mut self, dst: Reg, src: Reg) {
+        self.emit(ALU64 | XOR | X, dst, src, 0, 0);
     }
 
     pub fn xor_imm(&mut self, dst: Reg, imm: i32) {
@@ -203,6 +218,12 @@ impl Asm {
     }
 
     /// Compares the low 32 bits only.
+    pub fn jump32_if(&mut self, cond: Cond, dst: Reg, src: Reg, to: Label) {
+        self.jumps.push((self.insns.len(), to));
+        self.emit(JMP32 | cond as u8 | X, dst, src, 0, 0);
+    }
+
+    /// Compares the low 32 bits only.
     pub fn jump32_if_imm(&mut self, cond: Cond, dst: Reg, imm: i32, to: Label) {
         self.jumps.push((self.insns.len(), to));
         self.emit(JMP32 | cond as u8 | K, dst, R0, 0, imm);
@@ -258,6 +279,10 @@ mod tests {
         asm.be(R2, 16);
         asm.store(Size::U16, FP, -8, R3);
         asm.jump32_if_imm(Cond::Sle, R4, 0, start);
+        asm.mov64_imm(R5, 0x0123_4567_89ab_cdef);
+        asm.or(R1, R2);
+        asm.xor(R3, R4);
+        asm.jump32_if(Cond::Eq, R5, R0, start);
         let insns = asm.finish();
         assert_eq!(
             (insns[0].code, insns[0].regs, insns[0].imm),
@@ -279,5 +304,13 @@ mod tests {
         assert_eq!((insns[3].code, insns[3].imm), (0xdc, 16));
         assert_eq!((insns[4].code, insns[4].regs), (0x6b, 0x3a));
         assert_eq!(insns[5].code, 0xd6);
+        assert_eq!(
+            (insns[6].code, insns[6].regs, insns[6].imm as u32),
+            (0x18, 5, 0x89ab_cdef)
+        );
+        assert_eq!((insns[7].code, insns[7].imm), (0, 0x0123_4567));
+        assert_eq!((insns[8].code, insns[8].regs), (0x4f, 0x21));
+        assert_eq!((insns[9].code, insns[9].regs), (0xaf, 0x43));
+        assert_eq!((insns[10].code, insns[10].regs), (0x1e, 0x05));
     }
 }

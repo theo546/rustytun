@@ -2,10 +2,11 @@
 # rustytun, the client on the interface of its main table's default route, not on that
 # of another table's. The router tracks TCP windows, drops what it finds invalid and never picks
 # up connections midway, as the strictest home routers do. Checks that the first
-# handshake gets through at once, that bulk traffic both ways never looks invalid,
-# and that the client connects again after the server restarts and after the router
-# loses its state; and that a router picking connections up midway, as Linux does by
-# default, loses nothing when it loses its state.
+# handshake gets through at once, that Linux's TCP takes the server's SYN-ACKs, that
+# bulk traffic both ways never looks invalid, and that the client connects again after
+# the server restarts and after the router loses its state; and that a router picking
+# connections up midway, as Linux does by default, loses nothing when it loses its
+# state.
 #
 # The test driver numbers nodes alphabetically and gives node N the address
 # 192.168.V.N on each of its VLANs V.
@@ -46,7 +47,10 @@ pkgs.testers.runNixOSTest {
         1
         2
       ];
-      environment.systemPackages = [ pkgs.conntrack-tools ];
+      environment.systemPackages = [
+        pkgs.conntrack-tools
+        pkgs.netcat
+      ];
       networking.firewall.enable = false;
       boot.kernel.sysctl."net.ipv4.ip_forward" = 1;
       networking.nftables = {
@@ -147,6 +151,11 @@ pkgs.testers.runNixOSTest {
         # handshake 5 s later.
         client.succeed("ping -c 1 -W 3 10.0.0.2")
         router.succeed("conntrack -L -p tcp | grep 'dport=1337' | grep ESTABLISHED | grep -q ASSURED")
+
+    with subtest("Linux's TCP takes the server's SYN-ACKs"):
+        # Its own connection, which the server opens as any other.
+        router.succeed("nc -z -w 5 192.168.2.3 1337")
+        server.wait_until_succeeds("journalctl -u rustytun | grep -q '192.168.2.2:[0-9]*: connected'", timeout=10)
 
     with subtest("bulk traffic both ways never looks invalid"):
         client.succeed("iperf3 -c 10.0.0.2 -t 5")

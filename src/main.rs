@@ -39,6 +39,7 @@ usage: rustytun [--listen TCP:UDP]... [--remote HOST:PORT]... [options]
 const CONNS: u32 = 4096;
 const REMOTES: u32 = 256;
 const EVENTS: u32 = 256 * 1024;
+const HANDSHAKES: u32 = 64 * 1024;
 const REPORT: Duration = Duration::from_secs(60);
 /// How often the interfaces are checked for having been replaced.
 const RECHECK: Duration = Duration::from_secs(5);
@@ -46,6 +47,7 @@ const RECHECK: Duration = Duration::from_secs(5);
 const EVENTS_READY: u64 = 0;
 const SIGNAL: u64 = 1;
 const TICK: u64 = 2;
+const HANDSHAKES_READY: u64 = 3;
 
 struct Args {
     config: Config,
@@ -242,6 +244,14 @@ impl Anomalies {
             ),
             (Stat::Merged, "segments dropped, merged by receive offload"),
             (Stat::Failed, "packets the kernel could not resize"),
+            (
+                Stat::TooManySegments,
+                "segments dropped, past what a connection sends userspace a second",
+            ),
+            (
+                Stat::TooManyHandshakes,
+                "handshakes dropped, past what a source completes a second",
+            ),
         ] {
             let index = stat as usize;
             let Ok(count) = self.stats.counter(index as u32, self.cpus) else {
@@ -288,6 +298,17 @@ fn signals() -> io::Result<OwnedFd> {
     }
 }
 
+/// The key of the SYN cookies, new at each start.
+fn cookie_key() -> io::Result<[u64; 2]> {
+    let mut key = [0u64; 2];
+    // SAFETY: `key` is valid for its 16 bytes.
+    let read = unsafe { libc::getrandom(key.as_mut_ptr().cast(), 16, 0) };
+    if read != 16 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(key)
+}
+
 /// A descriptor readable every second.
 fn ticker() -> io::Result<OwnedFd> {
     // SAFETY: no pointers.
@@ -326,12 +347,19 @@ fn run(args: Args) -> io::Result<()> {
     let conns = Map::hash::<Key, Conn>("rt_conns", CONNS)?;
     let remotes = Map::hash::<Key, u8>("rt_remotes", REMOTES)?;
     let events = RingBuf::new("rt_events", EVENTS)?;
+    let handshakes = RingBuf::new("rt_handshakes", HANDSHAKES)?;
+    let secret = Map::array::<[u64; 2]>("rt_secret", 1)?;
+    secret.insert(&0u32, &cookie_key()?)?;
+    let sources = Map::lru::<[u8; 16], [u32; 2]>("rt_sources", CONNS)?;
     let stats = Map::counters("rt_stats", prog::STATS)?;
     let maps = prog::Maps {
         ports: ports.fd(),
         conns: conns.fd(),
         remotes: remotes.fd(),
         events: events.fd(),
+        handshakes: handshakes.fd(),
+        secret: secret.fd(),
+        sources: sources.fd(),
         stats: stats.fd(),
     };
 
@@ -354,7 +382,7 @@ fn run(args: Args) -> io::Result<()> {
         mark: args.mark,
     };
     let (listen, remotes) = (args.config.listen.clone(), args.config.remotes.clone());
-    let mut tunnel = Tunnel::new(system, args.config, Instant::now())?;
+    let mut tunnel = Tunnel::new(system, args.config)?;
     let interfaces = if args.interfaces.is_empty() {
         let found = routes::default_interfaces()
             .map_err(|e| io::Error::new(e.kind(), format!("default routes: {e}")))?;
@@ -387,10 +415,11 @@ fn run(args: Args) -> io::Result<()> {
     let epoll = owned(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })?;
     let (signals, ticker) = (signals()?, ticker()?);
     epoll_add(&epoll, events.fd(), EVENTS_READY)?;
+    epoll_add(&epoll, handshakes.fd(), HANDSHAKES_READY)?;
     epoll_add(&epoll, signals.as_raw_fd(), SIGNAL)?;
     epoll_add(&epoll, ticker.as_raw_fd(), TICK)?;
     let (mut reported, mut rechecked) = (Instant::now(), Instant::now());
-    let mut ready = [libc::epoll_event { events: 0, u64: 0 }; 3];
+    let mut ready = [libc::epoll_event { events: 0, u64: 0 }; 4];
     loop {
         // SAFETY: `ready` is valid for its length.
         let n = unsafe {
@@ -409,18 +438,28 @@ fn run(args: Args) -> io::Result<()> {
             return Err(e);
         }
         let now = Instant::now();
+        let read = |ring: &RingBuf, tunnel: &mut Tunnel<System>| {
+            ring.drain(|record| {
+                if record.len() >= 8 {
+                    let kind = u32::from_ne_bytes(record[..4].try_into().expect("4 bytes"));
+                    let len = u32::from_ne_bytes(record[4..8].try_into().expect("4 bytes"));
+                    let data = &record[8..];
+                    tunnel.event(kind, &data[..(len as usize).min(data.len())], now);
+                }
+            });
+        };
         for event in &ready[..n as usize] {
             match event.u64 {
-                EVENTS_READY => events.drain(|record| {
-                    if record.len() >= 8 {
-                        let kind = u32::from_ne_bytes(record[..4].try_into().expect("4 bytes"));
-                        let len = u32::from_ne_bytes(record[4..8].try_into().expect("4 bytes"));
-                        let data = &record[8..];
-                        tunnel.event(kind, &data[..(len as usize).min(data.len())], now);
-                    }
-                }),
+                // Handshakes first, however many the other events.
+                EVENTS_READY | HANDSHAKES_READY => {
+                    read(&handshakes, &mut tunnel);
+                    read(&events, &mut tunnel);
+                }
                 SIGNAL => {
                     info!("stopping");
+                    // The programs first, which would answer the SYNs the resets bring
+                    // for a daemon that is gone.
+                    drop(attached);
                     tunnel.shutdown();
                     return Ok(());
                 }

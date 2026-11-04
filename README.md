@@ -24,7 +24,7 @@ WireGuard ── UDP ──► [egress: UDP → TCP] ══ fake TCP ══ NAT 
   handshake does not wait for its own retry.
 - No TUN interface, no routes, no NAT rules to set up: WireGuard's endpoint is the
   server itself.
-- One static binary of about 550 KB, `libc` as only dependency.
+- One static binary of about 590 KB, `libc` as only dependency.
 
 ## How it works
 
@@ -41,6 +41,9 @@ and ingress hooks (tcx), and fills the maps they read:
   its TCP header, whose last 8 become the UDP header, and its acknowledgment number
   advances. Its UDP checksum follows from the TCP one without reading the payload, so
   a segment damaged on the way becomes a datagram the kernel drops.
+- **Segments of no connection** to a listening port get their answer from ingress, as
+  from a TCP listening with SYN cookies: a SYN-ACK, or a reset. An acknowledgment of
+  a cookie goes to the daemon, which opens the connection.
 - **Everything else** of the tunnels, handshakes, keepalives and resets, goes to the
   daemon through a ring buffer and is dropped: the kernel's own TCP never sees it, so
   never resets a connection it knows nothing of. The daemon sends its segments through
@@ -56,15 +59,22 @@ holds. Datagrams whose checksum was computed in full get their checksum field se
 packet is also marked encapsulated, with its transport header at the TCP header, as
 for a tunnel: drivers that compute checksums by themselves from that header (Realtek
 `r8169`, Intel `i40e`, `ice`, Mellanox `mlx5`, ...) then leave it to the kernel's
-generic path.
+generic path. Without offload, the kernel computes it in software: on a Ryzen 9 5900X
+with a Realtek RTL8125, about 440 ns for a segment of 1383 bytes, more than the egress
+program's own 290 ns. Cards that compute checksums wherever told
+(`tx-checksum-ip-generic` in `ethtool -k`), as virtio's do, spare it.
 
-Servers answer SYNs with cookies, as a sequence number, and keep nothing until the
-handshake completes: SYN floods cost them nothing but answers, limited to 10,000 a
-second with the resets of unknown connections, which forged SYNs must outnumber to
-leave real ones unanswered. One source, an IPv4 address or an IPv6 /64, gets 10 of
-them a second, all that a forged one sends its victim, and keeps 64 connections at
-most: it can neither starve the others of answers nor fill the 4096 connections of
-the table.
+Servers answer SYNs with cookies and keep nothing until the handshake completes. The
+cookie, the SYN-ACK's sequence number, is SipHash-2-4 of the addresses, the ports and
+a period of about 69 s, under a key drawn at start, its lowest bit the period's
+parity, which tells an acknowledgment's period from the one before. Floods of SYNs and
+of segments of no connection never reach the daemon: the program answers each once,
+as Linux's TCP would. Acknowledgments of cookies reach it through a
+buffer of their own, 10 a second from one source, an IPv4 address or an IPv6 /64,
+which keeps 64 connections at most; a connection hands it 8 segments a second that
+are not its data, which its probes and their answers need. No one can starve the
+others of handshakes, fill the 4096 connections of the table, or drown the daemon
+through connections of their own.
 
 A reset or a FIN ends a connection only at the sequence number expected next, which
 data moves only when it acknowledges what was sent, and a SYN gets a challenge ACK
@@ -231,6 +241,14 @@ pick up connections midway (`nf_conntrack_tcp_loose = 0`): silence noticed, conn
 again in 3 ms; not at all if it did, as Linux does by default. The first ping through
 a fresh WireGuard handshake, over a connection opening for it, came back in 7 ms.
 
+Floods, on the server VM, from a network namespace through a veth pair, their sources
+forged in 10.200.0.0/16, the client VM's rustytun restarting meanwhile: offered
+200,000 SYNs a second, the VM's vCPU took in 168,000, the program answered them all,
+the daemon idle, and the client was back in 0.2 s; likewise for acknowledgments of
+nothing, 164,000 resets a second. The program spends about 600 ns on each, SipHash
+included. One address replaying the acknowledgments of 200 cookies, 150,000 a second,
+got its 64 connections and no more, the daemon at 0.6 % of the CPU and no event lost.
+
 ## Development
 
 ```sh
@@ -243,16 +261,20 @@ cargo test
 The tests that load the programs need `CAP_BPF` and `CAP_NET_ADMIN`; without them,
 they say so and pass. As root, they run the programs on packets made up for them,
 through `BPF_PROG_TEST_RUN`: datagrams of every length, IPv4 and IPv6, become segments
-with valid checksums and come back unchanged.
+with valid checksums and come back unchanged; SYN-ACKs and resets are, byte for byte,
+the segments userspace builds, and cookies the standard library's SipHash. The
+kernel checks programs harder without `CAP_PERFMON`, as the service runs: run them so
+too, with `capsh --drop=cap_sys_admin,cap_perfmon -- -c 'cargo test'`.
 
 `nix flake check` also boots a client behind a strict NAT router and a server, runs
 WireGuard between them over rustytun, and checks that the first handshake gets
-through at once, that bulk traffic never looks invalid to the router, and that the
-client connects again after the server restarts and after the router loses its state.
+through at once, that Linux's TCP takes the server's SYN-ACKs, that bulk traffic never
+looks invalid to the router, and that the client connects again after the server
+restarts and after the router loses its state.
 
 The programs are written out in [`src/bpf/prog.rs`](src/bpf/prog.rs), through a small
-assembler, rather than built with a compiler toolchain and loaded by a library: they
-are a few hundred instructions.
+assembler, rather than built with a compiler toolchain and loaded by a library: 638
+instructions out, 2250 in, SipHash among them.
 
 ## License
 
