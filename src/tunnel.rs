@@ -53,8 +53,9 @@ pub struct Config {
 const SYN_INTERVAL: Duration = Duration::from_secs(1);
 const SYN_TRIES: u32 = 4;
 /// The connections one source keeps, see [`source_of`]: a host needs one per WireGuard
-/// interface, two while it reconnects.
-const SOURCE_CONNS: u32 = 64;
+/// interface, two while it reconnects, and the hosts behind one NAT share them. The
+/// fewer, the more sources it takes to fill the table.
+const SOURCE_CONNS: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Role {
@@ -460,8 +461,8 @@ impl<K: Kernel> Tunnel<K> {
     }
 
     /// A segment to a listening port that acknowledges a cookie, as the ingress program
-    /// found: it opens the connection, unless its source has as many as it may, which
-    /// gets the reset of a closed port.
+    /// found: it opens the connection, unless its source has as many as it may or the
+    /// kernel does not keep it, the table full: then it gets the reset of a closed port.
     fn handshake(&mut self, segment: &Segment, now: Instant) {
         let Some(&udp) = self.delivers.get(&segment.dst.port()) else {
             return;
@@ -471,15 +472,15 @@ impl<K: Kernel> Tunnel<K> {
             // Opened by an earlier one.
             return self.segment(segment, now);
         }
+        let rst = Segment {
+            src: segment.dst,
+            dst: segment.src,
+            seq: segment.ack,
+            ack: 0,
+            flags: RST,
+            len: 0,
+        };
         if !self.admit(segment.src.ip()) {
-            let rst = Segment {
-                src: segment.dst,
-                dst: segment.src,
-                seq: segment.ack,
-                ack: 0,
-                flags: RST,
-                len: 0,
-            };
             return self.send(&rst);
         }
         let mut flow = Flow::new(Role::Server, segment.src, segment.dst.ip(), udp, now);
@@ -494,11 +495,15 @@ impl<K: Kernel> Tunnel<K> {
             rcv_nxt: flow.rcv,
             ..Conn::default()
         };
-        info!("{}: connected to port {}", segment.src, flow.tcp_port);
         // Tells the client it can send what it kept meanwhile.
         let ack = flow.segment(flow.snd, flow.rcv, ACK);
         self.flows.insert(key, flow);
-        self.try_io(|t| t.kernel.set_conn(&key, &conn));
+        if let Err(e) = self.kernel.set_conn(&key, &conn) {
+            warn!("{}: refused, its connection not kept: {e}", segment.src);
+            self.forget(key);
+            return self.send(&rst);
+        }
+        info!("{}: connected to port {}", segment.src, segment.dst.port());
         self.send(&ack);
     }
 

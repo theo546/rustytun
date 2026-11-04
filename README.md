@@ -69,12 +69,14 @@ cookie, the SYN-ACK's sequence number, is SipHash-2-4 of the addresses, the port
 a period of about 69 s, under a key drawn at start, its lowest bit the period's
 parity, which tells an acknowledgment's period from the one before. Floods of SYNs and
 of segments of no connection never reach the daemon: the program answers each once,
-as Linux's TCP would. Acknowledgments of cookies reach it through a
-buffer of their own, 10 a second from one source, an IPv4 address or an IPv6 /64,
-which keeps 64 connections at most; a connection hands it 8 segments a second that
-are not its data, which its probes and their answers need. No one can starve the
-others of handshakes, fill the 4096 connections of the table, or drown the daemon
-through connections of their own.
+as Linux's TCP would. Acknowledgments of cookies reach it through a buffer of their
+own, 10 a second from one source, an IPv4 address or an IPv6 /64, which keeps 8
+connections at most, shared by the hosts behind one NAT: enough for 4 WireGuard links
+to a server, each opened again meanwhile. A connection hands the daemon 8 segments a
+second that are not its data, which its probes and their answers need. A source can
+neither starve the others of handshakes nor drown the daemon; it takes 512 of them,
+with real addresses, to fill the 4096 connections of the table, after which no other
+host connects until they go.
 
 A reset or a FIN ends a connection only at the sequence number expected next, which
 data moves only when it acknowledges what was sent, and a SYN gets a challenge ACK
@@ -247,7 +249,7 @@ forged in 10.200.0.0/16, the client VM's rustytun restarting meanwhile: offered
 the daemon idle, and the client was back in 0.2 s; likewise for acknowledgments of
 nothing, 164,000 resets a second. The program spends about 600 ns on each, SipHash
 included. One address replaying the acknowledgments of 200 cookies, 150,000 a second,
-got its 64 connections and no more, the daemon at 0.6 % of the CPU and no event lost.
+got its 8 connections and no more, the daemon idle and no event lost.
 
 ## Development
 

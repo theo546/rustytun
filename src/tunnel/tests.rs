@@ -16,6 +16,8 @@ struct Fake {
     random: u32,
     /// That of every SYN-ACK of `ingress`, which a restart changes.
     cookie: u32,
+    /// The connections it keeps at most.
+    capacity: usize,
 }
 
 impl Fake {
@@ -30,6 +32,7 @@ impl Fake {
             data: Vec::new(),
             random,
             cookie: random.wrapping_mul(0x0c00_c1e5),
+            capacity: usize::MAX,
         }
     }
 
@@ -44,6 +47,10 @@ impl Kernel for Fake {
     }
 
     fn set_conn(&mut self, key: &Key, conn: &Conn) -> io::Result<()> {
+        if !self.conns.contains_key(key) && self.conns.len() == self.capacity {
+            // What a full hash map says.
+            return Err(io::Error::from_raw_os_error(libc::E2BIG));
+        }
         self.conns.insert(*key, *conn);
         Ok(())
     }
@@ -515,6 +522,17 @@ fn one_source_keeps_so_many_connections() {
     pair.after(15);
     assert!(pair.server.kernel().conns.is_empty());
     assert!(pair.server.sources.is_empty());
+}
+
+#[test]
+fn a_full_table_resets_handshakes() {
+    let mut pair = Pair::new();
+    pair.server.kernel().capacity = 1;
+    assert_eq!(handshake(&mut pair, "192.0.2.1:1000"), ACK);
+    assert_eq!(handshake(&mut pair, "192.0.2.2:1000"), RST);
+    // Neither kept nor counted.
+    assert_eq!(pair.server.flows.len(), 1);
+    assert_eq!(pair.server.sources.len(), 1);
 }
 
 #[test]
