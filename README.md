@@ -4,7 +4,8 @@ UDP over fake TCP connections, for links where UDP fares badly, as
 [phantun](https://github.com/dndx/phantun) does, but the packets never leave the
 kernel: eBPF programs rewrite datagrams into TCP segments as they leave the host, and
 segments back into datagrams as they arrive, before the network stack sees them.
-WireGuard over rustytun runs as fast as WireGuard alone.
+WireGuard over rustytun runs as fast as WireGuard alone, but for a few percent when
+its encryption fills the CPU.
 
 ```
 WireGuard ── UDP ──► [egress: UDP → TCP] ══ fake TCP ══ NAT ══► [ingress: TCP → UDP] ── UDP ──► WireGuard
@@ -202,21 +203,24 @@ buffers, BBR and `fq_codel`. `iperf3` for 15 s through WireGuard, two rounds, Mb
 
 | Link | TCP up | TCP down | UDP up, 1200 B | UDP down, 1200 B |
 |---|---|---|---|---|
-| WireGuard alone | 657-683 | 753-754 | 488-501 | 628-631 |
-| WireGuard over phantun | 354-361 | 281-288 | 279-283 | 224-233 |
-| WireGuard over mimic | 562-582 | 665-741 | 478-485 | 600-611 |
-| WireGuard over rustytun | 654-676 | 792-798 | 512-516 | 611-626 |
+| WireGuard alone | 665-683 | 778-799 | 500-514 | 643 |
+| WireGuard over phantun | 367-372 | 312-325 | 269-270 | 231-236 |
+| WireGuard over mimic | 600-636 | 737-751 | 464-483 | 617-619 |
+| WireGuard over rustytun | 642-686 | 722-751 | 482-521 | 595-627 |
 
-WireGuard's encryption fills the vCPU: rustytun adds nothing measurable to it, mimic
-keeps within about 15 %, phantun halves what gets through. At a fixed rate, the CPU
-each VM spends, kernel included, server then client:
+WireGuard's encryption fills the vCPU. rustytun keeps within the rounds' spread of
+WireGuard alone but for UDP down, where the server's vCPU is full and the 300 ns its
+programs spend on a packet show: about 5 % less. mimic keeps within about 10 %, phantun
+halves what gets through. TCP down varies most: three more rounds gave WireGuard alone
+707 to 794 Mbit/s, rustytun 760 to 795. At a fixed rate, the CPU each VM spends, kernel
+included, server then client:
 
 | Load | WireGuard alone | over phantun | over mimic | over rustytun |
 |---|---|---|---|---|
-| TCP up, 300 Mbit/s | 57-59 %, 19-20 % | 92 %, 50 % | 59-62 %, 26 % | 55-58 %, 19-21 % |
-| TCP down, 300 Mbit/s | 43-44 %, 36 % | 97 %, 68 %, at 284-288 Mbit/s | 49-50 %, 38-40 % | 46 %, 35-37 % |
-| UDP up, 300 B × 20 000/s | 51-52 %, 20-51 % | 89-93 %, 76-79 % | 57-60 %, 34-57 % | 54-59 %, 21-42 % |
-| UDP down, 300 B × 20 000/s | 73-74 %, 33 % | 98 %, 45-49 % | 77-80 %, 35-36 % | 76-78 %, 32 % |
+| TCP up, 300 Mbit/s | 56-59 %, 18-19 % | 90-92 %, 47-52 % | 56-61 %, 26-27 % | 56-57 %, 21 % |
+| TCP down, 300 Mbit/s | 41-46 %, 34-36 % | 92-94 %, 64-67 % | 49-50 %, 36-37 % | 48-49 %, 35 % |
+| UDP up, 300 B × 20 000/s | 45-57 %, 46-54 % | 84-92 %, 72-76 % | 58-60 %, 20-51 % | 45-54 %, 56 % |
+| UDP down, 300 B × 20 000/s | 66-71 %, 32-34 % | 97-98 %, 46-47 % | 75 %, 31-34 % | 74-76 %, 32-33 % |
 
 mimic runs only during its own measurements: its XDP program, native on these virtio
 cards, turns their receive offloads off for the whole interface, which the other
@@ -226,8 +230,8 @@ Recovery, a client pinging its server through WireGuard 5 times a second:
 
 | Event | Pings lost for |
 |---|---|
-| Server restarted | 1.5 s, until it was back |
-| Link cut both ways for 30 s | 31.2 s: silence noticed after 15 s, connected again within a second of the link's return |
+| Server restarted | 1.8 s, until it was back |
+| Link cut both ways for 30 s | 30.4 s: silence noticed after 15 s, connected again within half a second of the link's return |
 
 [`bench/`](bench) holds the scripts behind these numbers: `setup.sh` prepares the two
 VMs, `compare.sh` and `recovery.sh` measure, `teardown.sh` cleans up.
