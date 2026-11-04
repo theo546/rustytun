@@ -219,7 +219,10 @@ Recovery, a client pinging its server through WireGuard 5 times a second:
 [`bench/`](bench) holds the scripts behind these numbers: `setup.sh` prepares the two
 VMs, `compare.sh` and `recovery.sh` measure, `teardown.sh` cleans up.
 
-Measured by hand on the same VMs: over IPv6, TCP reached 701 Mbit/s up and 754 down.
+Measured by hand on the same VMs: over IPv6, side by side with IPv4 through the same
+rustytun, throughput stayed within 4 % of IPv4's, TCP and UDP both ways, with
+packets of 1500 bytes once wrapped, no checksum error, and the same recovery from a
+restarted server and from a 20 s outage.
 With the client in a network namespace behind a NAT that tracks TCP windows and drops
 what it finds invalid (`nf_conntrack_tcp_be_liberal = 0`, `ct state invalid drop`),
 669 Mbit/s up, 737 down, and 30 s of UDP at 400 Mbit/s one way without loss, nothing
