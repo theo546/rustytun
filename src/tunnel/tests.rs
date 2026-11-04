@@ -529,7 +529,7 @@ fn one_source_keeps_so_many_connections() {
     // One more gets the reset of a closed port, another source its connection.
     assert_eq!(handshake(&mut pair, "192.0.2.1:2000"), RST);
     assert_eq!(handshake(&mut pair, "192.0.2.2:1000"), ACK);
-    // One that closes makes room.
+    // One that closes, at the sequence number its handshake left, makes room.
     let rst = to_server("192.0.2.1:1000", RST);
     pair.server
         .event(EVENT_SEGMENT, &packet::build(&rst, &[]), pair.now);

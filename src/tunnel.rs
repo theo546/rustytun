@@ -4,7 +4,7 @@
 //! Clients open a connection for each local UDP port that sends to a remote, as
 //! WireGuard does from its listening port, and open it again from a new port when the
 //! server is silent too long or resets it. Servers answer SYNs with cookies and keep
-//! no state until the handshake completes, then forget connections silent too long.
+//! no connection until the handshake completes, then forget those silent too long.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
@@ -397,14 +397,9 @@ impl<K: Kernel> Tunnel<K> {
         // At the sequence number next expected only, which anyone but the peer would
         // have to guess (RFC 5961, and see `prog::WINDOW`).
         if ends && flow.state == State::Established {
-            let next = self
-                .kernel
-                .conn(&key)
-                .ok()
-                .flatten()
-                .map(|conn| conn.rcv_nxt);
-            if next != Some(segment.seq) {
-                return debug!("{}: end out of sequence, ignored", flow.remote);
+            match self.kernel.conn(&key) {
+                Ok(Some(conn)) if conn.rcv_nxt == segment.seq => {}
+                _ => return debug!("{}: end out of sequence, ignored", flow.remote),
             }
         }
         match (flow.role, flow.state) {
@@ -644,7 +639,7 @@ impl<K: Kernel> Tunnel<K> {
             self.tick_flow(key, now);
         }
         // Sources with no connection and all their answers are as good as unknown.
-        (self.sources)
+        self.sources
             .retain(|_, source| source.conns > 0 || source.answers.left(now) < SOURCE_ANSWERS);
     }
 
