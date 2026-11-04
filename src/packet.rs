@@ -128,14 +128,15 @@ fn checksum(src: IpAddr, dst: IpAddr, l4: &[u8]) -> u16 {
 }
 
 /// The segment, carrying `payload`, as an IP packet for a raw socket that sends
-/// headers as given. SYNs carry a maximum segment size and the window scale, as the
-/// end of a real connection would. IPv4 leaves its identification and checksum to the
-/// kernel.
-pub fn build(segment: &Segment, payload: &[u8]) -> Vec<u8> {
+/// headers as given. SYNs carry the options of Linux's without timestamps: the largest
+/// segment the path's `mtu` takes, SACK permitted, the window scale. IPv4 leaves its
+/// identification and checksum to the kernel.
+pub fn build(segment: &Segment, payload: &[u8], mtu: u32) -> Vec<u8> {
     let options: &[u8] = if segment.has(SYN) {
-        let mss: u16 = if segment.src.is_ipv4() { 1460 } else { 1440 };
+        let headers = if segment.src.is_ipv4() { 40 } else { 60 };
+        let mss = u16::try_from(mtu.saturating_sub(headers)).unwrap_or(u16::MAX);
         let [high, low] = mss.to_be_bytes();
-        &[2, 4, high, low, 1, 3, 3, WINDOW_SCALE]
+        &[2, 4, high, low, 1, 1, 4, 2, 1, 3, 3, WINDOW_SCALE]
     } else {
         &[]
     };
@@ -197,28 +198,45 @@ mod tests {
         ] {
             for flags in [SYN, SYN | ACK, ACK, RST | ACK] {
                 let sent = segment(src, dst, flags);
-                let packet = build(&sent, &[]);
+                let packet = build(&sent, &[], 1500);
                 assert_eq!(tcp(&packet), Some(sent.clone()));
                 let data = Segment {
                     len: 3,
                     ..sent.clone()
                 };
-                assert_eq!(tcp(&build(&data, b"abc")), Some(data));
+                assert_eq!(tcp(&build(&data, b"abc", 1500)), Some(data));
             }
         }
     }
 
     #[test]
     fn checksums_verify() {
-        let packet = build(&segment("192.0.2.1:51820", "198.51.100.7:1337", SYN), &[]);
+        let packet = build(
+            &segment("192.0.2.1:51820", "198.51.100.7:1337", SYN),
+            &[],
+            1500,
+        );
         let (src, dst, _, _, l4) = ip(&packet).unwrap();
         // A segment with its checksum sums to all ones.
         let mut acc = sum(0, &octets(src));
         acc = sum(acc, &octets(dst));
         acc += 6 + l4.len() as u32;
         assert_eq!(fold(sum(acc, l4)), 0xffff);
-        assert_eq!(&l4[20..], &[2, 4, 0x05, 0xb4, 1, 3, 3, 14]);
-        assert_eq!(l4[12], 7 << 4);
+        assert_eq!(&l4[20..], &[2, 4, 0x05, 0xb4, 1, 1, 4, 2, 1, 3, 3, 14]);
+        assert_eq!(l4[12], 8 << 4);
+    }
+
+    #[test]
+    fn syns_say_the_largest_segment_the_path_takes() {
+        for (src, dst, mtu, mss) in [
+            ("192.0.2.1:1", "192.0.2.2:2", 1500, 1460u16),
+            ("192.0.2.1:1", "192.0.2.2:2", 9000, 8960),
+            ("[2001:db8::1]:1", "[2001:db8::2]:2", 1500, 1440),
+        ] {
+            let packet = build(&segment(src, dst, SYN), &[], mtu);
+            let (.., l4) = ip(&packet).unwrap();
+            assert_eq!(l4[22..24], mss.to_be_bytes());
+        }
     }
 
     #[test]
@@ -229,7 +247,7 @@ mod tests {
 
     #[test]
     fn truncated_or_foreign_packets_are_refused() {
-        let packet = build(&segment("192.0.2.1:1", "192.0.2.2:2", ACK), &[]);
+        let packet = build(&segment("192.0.2.1:1", "192.0.2.2:2", ACK), &[], 1500);
         assert_eq!(tcp(&packet[..30]), None);
         assert_eq!(udp(&packet), None);
         assert_eq!(tcp(&[0x46; 60]), None);

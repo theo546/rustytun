@@ -162,9 +162,9 @@ pub fn reserve(addr: SocketAddr) -> io::Result<(OwnedFd, u16)> {
     Ok((fd, port))
 }
 
-/// The address this host sends from to reach `to`, as the routing tables say for
-/// packets with `mark`.
-pub fn source_for(to: SocketAddr, mark: u32) -> io::Result<IpAddr> {
+/// A UDP socket connected to `to`, routed as the routing tables say for packets with
+/// `mark`.
+fn routed(to: SocketAddr, mark: u32) -> io::Result<OwnedFd> {
     let fd = socket(domain(to.ip()), libc::SOCK_DGRAM, 0)?;
     if mark != 0 {
         setsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_MARK, &mark)?;
@@ -172,7 +172,36 @@ pub fn source_for(to: SocketAddr, mark: u32) -> io::Result<IpAddr> {
     let (storage, len) = sockaddr(to);
     // SAFETY: `storage` holds an address of `len` bytes.
     check(unsafe { libc::connect(fd.as_raw_fd(), ptr::from_ref(&storage).cast(), len) })?;
-    Ok(local_addr(fd.as_raw_fd())?.ip())
+    Ok(fd)
+}
+
+/// The address this host sends from to reach `to`.
+pub fn source_for(to: SocketAddr, mark: u32) -> io::Result<IpAddr> {
+    Ok(local_addr(routed(to, mark)?.as_raw_fd())?.ip())
+}
+
+/// The MTU of the path to `to`, that of its route's interface unless the route or the
+/// path says less.
+pub fn path_mtu(to: SocketAddr, mark: u32) -> io::Result<u32> {
+    let fd = routed(to, mark)?;
+    let (level, name) = if to.is_ipv4() {
+        (libc::IPPROTO_IP, libc::IP_MTU)
+    } else {
+        (libc::IPPROTO_IPV6, libc::IPV6_MTU)
+    };
+    let mut mtu: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `mtu` is valid for the `len` bytes of the option.
+    check(unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            level,
+            name,
+            ptr::from_mut(&mut mtu).cast(),
+            &raw mut len,
+        )
+    })?;
+    Ok(mtu as u32)
 }
 
 /// The index of interface `name`, which must be Ethernet: the programs expect its
@@ -228,5 +257,7 @@ mod tests {
     fn loopback_is_reached_from_loopback() {
         let to = "127.0.0.1:9".parse().unwrap();
         assert_eq!(source_for(to, 0).unwrap(), IpAddr::from([127, 0, 0, 1]));
+        // Loopback's 65536, but for IPv4's largest packet.
+        assert_eq!(path_mtu(to, 0).unwrap(), 65535);
     }
 }

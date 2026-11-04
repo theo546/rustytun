@@ -280,12 +280,10 @@ impl Family {
         ETH + self.header()
     }
 
-    /// The largest segment SYN-ACKs say they take, as userspace's SYNs do.
-    fn mss(self) -> u16 {
-        match self {
-            Self::V4 => 1460,
-            Self::V6 => 1440,
-        }
+    /// The largest segment SYN-ACKs say an interface of `mtu` takes, as userspace's SYNs
+    /// do.
+    fn mss(self, mtu: u32) -> u16 {
+        u16::try_from(mtu.saturating_sub((self.header() + 20) as u32)).unwrap_or(u16::MAX)
     }
 }
 
@@ -829,20 +827,20 @@ fn tcp_header(g: &mut Gen, family: Family) {
 
 /// Established connections' data segments become their UDP datagrams again; their
 /// other segments go to userspace, so many a second, and those of no connection get
-/// their answer here: see `stranger`.
-pub fn ingress(maps: &Maps) -> Vec<Insn> {
+/// their answer here, from an interface of `mtu`: see `stranger`.
+pub fn ingress(maps: &Maps, mtu: u32) -> Vec<Insn> {
     let mut g = Gen::new(maps);
     let v6 = g.asm.label();
     g.prologue(v6);
-    ingress_family(&mut g, Family::V4);
+    ingress_family(&mut g, Family::V4, mtu);
     g.asm.bind(v6);
-    ingress_family(&mut g, Family::V6);
+    ingress_family(&mut g, Family::V6, mtu);
     g.epilogue(false);
     g.asm.finish()
 }
 
 #[allow(clippy::too_many_lines)]
-fn ingress_family(g: &mut Gen, family: Family) {
+fn ingress_family(g: &mut Gen, family: Family, mtu: u32) {
     let l4 = family.l4();
     let a = &mut g.asm;
     let (limited, unknown, merged, failed, acked) =
@@ -1006,7 +1004,7 @@ fn ingress_family(g: &mut Gen, family: Family) {
     a.mov_imm(R9, EVENT_SEGMENT as i32);
     a.jump(g.punt);
 
-    stranger(g, family, unknown);
+    stranger(g, family, unknown, mtu);
     for (label, stat) in [
         (merged, Stat::Merged),
         (failed, Stat::Failed),
@@ -1027,7 +1025,7 @@ fn ingress_family(g: &mut Gen, family: Family) {
 /// userspace, which opens the connection, so many a second from one source. Anything
 /// else gets a reset, but resets.
 #[allow(clippy::too_many_lines)]
-fn stranger(g: &mut Gen, family: Family, at: Label) {
+fn stranger(g: &mut Gen, family: Family, at: Label, mtu: u32) {
     let l4 = family.l4();
     let a = &mut g.asm;
     let (hash, this_period, synack, rst, unacked, handshake, answer) = (
@@ -1103,7 +1101,7 @@ fn stranger(g: &mut Gen, family: Family, at: Label) {
     a.be(R1, 32);
     a.add_imm(R1, 1);
     a.store(Size::U32, FP, ACK, R1);
-    a.mov_imm(R7, 28);
+    a.mov_imm(R7, 32);
     a.mov_imm(R8, TCP_SYN | TCP_ACK);
     a.jump(answer);
 
@@ -1185,13 +1183,13 @@ fn stranger(g: &mut Gen, family: Family, at: Label) {
     a.bind(too_many);
     g.fail_with(Stat::TooManyHandshakes);
 
-    answer_back(g, family, answer);
+    answer_back(g, family, answer, mtu);
 }
 
 /// Turns the segment into the answer whose TCP header length is in `R7`, flags in `R8`
 /// and numbers on the stack, and sends it back where it came from.
 #[allow(clippy::too_many_lines)]
-fn answer_back(g: &mut Gen, family: Family, at: Label) {
+fn answer_back(g: &mut Gen, family: Family, at: Label, mtu: u32) {
     let l4 = family.l4();
     let a = &mut g.asm;
     let (summed, failed) = (a.label(), a.label());
@@ -1271,17 +1269,18 @@ fn answer_back(g: &mut Gen, family: Family, at: Label) {
     g.fold(R3, R5);
     g.asm.store(Size::U16, R2, l4 + 16, R3);
     g.sum_words(R9, l4, 5);
-    // A SYN-ACK's options.
+    // A SYN-ACK's options, those of userspace's SYNs.
     let a = &mut g.asm;
     a.mov(R1, R8);
     a.and_imm(R1, TCP_SYN);
     a.jump_if_imm(Cond::Eq, R1, 0, summed);
-    g.packet(l4 + 28, g.drop);
-    let [high, low] = family.mss().to_be_bytes();
+    g.packet(l4 + 32, g.drop);
+    let [high, low] = family.mss(mtu).to_be_bytes();
     let a = &mut g.asm;
     a.store_imm(Size::U32, R2, l4 + 20, wire32([2, 4, high, low]));
-    a.store_imm(Size::U32, R2, l4 + 24, wire32([1, 3, 3, WINDOW_SCALE]));
-    g.sum_words(R9, l4 + 20, 2);
+    a.store_imm(Size::U32, R2, l4 + 24, wire32([1, 1, 4, 2]));
+    a.store_imm(Size::U32, R2, l4 + 28, wire32([1, 3, 3, WINDOW_SCALE]));
+    g.sum_words(R9, l4 + 20, 3);
     g.asm.bind(summed);
     g.fold(R9, R5);
     let a = &mut g.asm;

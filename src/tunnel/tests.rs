@@ -146,7 +146,7 @@ fn whole(src: &str, dst: &str, payload: &[u8]) -> Vec<u8> {
 /// in the tunnel's name; drops the others.
 fn ingress(tunnel: &mut Tunnel<Fake>, segment: &Segment, now: Instant) {
     let port = segment.dst.port();
-    let packet = packet::build(segment, &[]);
+    let packet = packet::build(segment, &[], 1500);
     let known = (tunnel.delivers.get(&port))
         .is_some_and(|&udp| tunnel.kernel.conns.contains_key(&key(udp, segment.src)));
     if known {
@@ -376,7 +376,7 @@ fn a_reset_reconnects_at_once() {
     };
     // Of another sequence number, it is ignored.
     pair.client
-        .event(EVENT_SEGMENT, &packet::build(&rst, &[]), pair.now);
+        .event(EVENT_SEGMENT, &packet::build(&rst, &[], 1500), pair.now);
     assert_eq!(pair.client.kernel().sent, []);
     assert_eq!(pair.client_conn(), conn);
     let rst = Segment {
@@ -384,7 +384,7 @@ fn a_reset_reconnects_at_once() {
         ..rst
     };
     pair.client
-        .event(EVENT_SEGMENT, &packet::build(&rst, &[]), pair.now);
+        .event(EVENT_SEGMENT, &packet::build(&rst, &[], 1500), pair.now);
     let sent = pair.client.kernel().take();
     assert_eq!(sent.len(), 1);
     assert_eq!((sent[0].flags, sent[0].src.port()), (SYN, 40002));
@@ -404,7 +404,7 @@ fn servers_end_connections_at_their_sequence_number_only() {
             flags,
             len: 0,
         };
-        packet::build(&segment, &[])
+        packet::build(&segment, &[], 1500)
     };
     for (flags, seq) in [
         (RST, conn.rcv_nxt.wrapping_add(1)),
@@ -510,7 +510,7 @@ fn one_source_keeps_so_many_connections() {
     // One that closes, at the sequence number its handshake left, makes room.
     let rst = to_server("192.0.2.1:1000", RST);
     pair.server
-        .event(EVENT_SEGMENT, &packet::build(&rst, &[]), pair.now);
+        .event(EVENT_SEGMENT, &packet::build(&rst, &[], 1500), pair.now);
     assert_eq!(handshake(&mut pair, "192.0.2.1:2000"), ACK);
     let per_source = pair.server.config.per_source as usize;
     assert_eq!(pair.server.kernel().conns.len(), per_source + 1);
@@ -627,7 +627,7 @@ fn kept_datagrams_go_without_word_from_the_server() {
         len: 0,
     };
     pair.client
-        .event(EVENT_SEGMENT, &packet::build(&synack, &[]), pair.now);
+        .event(EVENT_SEGMENT, &packet::build(&synack, &[], 1500), pair.now);
     assert_eq!(pair.client.kernel().data, []);
     pair.after(1);
     assert_eq!(

@@ -13,10 +13,10 @@ WireGuard ── UDP ──► [egress: UDP → TCP] ══ fake TCP ══ NAT 
 
 - IPv4 and IPv6, any number of servers and clients; one daemon per host serves both
   roles.
-- Connections look like TCP to the middleboxes on the way: three-way handshake,
-  sequence and acknowledgment numbers that track what was sent, window scaling, valid
-  checksums. Home routers that track TCP windows and drop what they find invalid let
-  them through.
+- Connections look like TCP to the middleboxes on the way: three-way handshake, SYNs
+  with the options of Linux's but timestamps, sequence and acknowledgment numbers that
+  track what was sent, window scaling, valid checksums. Home routers that track TCP
+  windows and drop what they find invalid let them through.
 - Keepalives: a client probes a silent server, each second until answered, and
   connects again from a new port when it stays silent, when it resets the connection,
   or when it restarts. Servers forget silent clients.

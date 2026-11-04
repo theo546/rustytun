@@ -184,8 +184,14 @@ impl Kernel for System {
     }
 
     fn send(&mut self, segment: &Segment, payload: &[u8]) -> io::Result<()> {
+        // Only SYNs say the largest segment the path takes.
+        let mtu = if segment.has(packet::SYN) {
+            net::path_mtu(segment.dst, self.mark)?
+        } else {
+            0
+        };
         self.raw
-            .send(&packet::build(segment, payload), segment.dst.ip())
+            .send(&packet::build(segment, payload, mtu), segment.dst.ip())
     }
 
     fn random(&mut self) -> u32 {
@@ -209,7 +215,7 @@ fn attach(name: &str, maps: &prog::Maps) -> io::Result<Attached> {
     let with_name = |e: io::Error| io::Error::new(e.kind(), format!("{name}: {e}"));
     let (index, mtu) = (net::interface(name)?, net::mtu(name).map_err(with_name)?);
     let egress = Program::load("rustytun_out", &prog::egress(maps, mtu))?;
-    let ingress = Program::load("rustytun_in", &prog::ingress(maps))?;
+    let ingress = Program::load("rustytun_in", &prog::ingress(maps, mtu))?;
     Ok(Attached {
         name: name.to_owned(),
         index,

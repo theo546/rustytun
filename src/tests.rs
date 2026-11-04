@@ -57,8 +57,8 @@ impl Rig {
         };
         let egress = Program::load("rt_egress", &prog::egress(&maps, 1500))
             .unwrap_or_else(|e| panic!("{e}"));
-        let ingress =
-            Program::load("rt_ingress", &prog::ingress(&maps)).unwrap_or_else(|e| panic!("{e}"));
+        let ingress = Program::load("rt_ingress", &prog::ingress(&maps, 1500))
+            .unwrap_or_else(|e| panic!("{e}"));
         Some(Self {
             ports,
             conns,
@@ -415,7 +415,7 @@ fn what_is_not_data_goes_to_userspace() {
         len: 0,
     };
     let mut packet = vec![2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 0x08, 0x00];
-    packet.extend(packet::build(&synack, &[]));
+    packet.extend(packet::build(&synack, &[], 1500));
     assert_eq!(rig.ingress.run(&mut packet).unwrap(), DROP);
     let events = rig.events();
     assert_eq!(events.len(), 1);
@@ -496,7 +496,7 @@ fn answered(sent: &[u8], got: &[u8]) -> Segment {
     assert_eq!((&got[..6], &got[6..12]), (&sent[6..12], &sent[..6]));
     let (header, ..) = ip(got);
     let segment = packet::tcp(&got[14..]).expect("a segment");
-    let mut built = packet::build(&segment, &[]);
+    let mut built = packet::build(&segment, &[], 1500);
     if header == 20 {
         built[10..12].copy_from_slice(&got[24..26]);
     }
@@ -521,7 +521,7 @@ fn syns_get_their_cookie_back() {
     for (local, peer) in ends() {
         for (options, data) in [
             (&[][..], &[][..]),
-            (&[2, 4, 5, 180, 1, 3, 3, 14][..], &[][..]),
+            (&[2, 4, 5, 180, 1, 1, 4, 2, 1, 3, 3, 14][..], &[][..]),
             (&linux[..], &b"fast open"[..]),
         ] {
             let syn = Segment {
