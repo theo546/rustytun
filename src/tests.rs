@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use super::*;
 use bpf::prog::{
     COOKIE_SHIFT, ESTABLISHED, EVENT_FLOW, EVENT_HANDSHAKE, EVENT_SEGMENT, LISTEN, MAX_HANDSHAKES,
-    MAX_PUNTS, MAX_SEGMENTS, REMOTE, SECOND_SHIFT, SERVER, SYN_SENT, WINDOW,
+    MAX_PUNTS, MAX_SEGMENTS, REMOTE, SECOND_SHIFT, SERVER, SLOT, SLOT_TCP, SYN_SENT, WINDOW,
 };
 use packet::{ACK, FIN, PSH, RST, SYN, Segment};
 use tunnel::key;
@@ -20,6 +20,7 @@ const KEY: [u64; 2] = [0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908];
 struct Rig {
     ports: Map,
     conns: Map,
+    clients: Map,
     remotes: Map,
     events: RingBuf,
     handshakes: RingBuf,
@@ -38,6 +39,7 @@ impl Rig {
             ports => ports.unwrap(),
         };
         let conns = Map::hash::<Key, Conn>("rt_conns", 16).unwrap();
+        let clients = Map::array::<Client>("rt_clients", prog::CLIENTS).unwrap();
         let remotes = Map::hash::<Key, u8>("rt_remotes", 16).unwrap();
         let events = RingBuf::new("rt_events", 1 << 16).unwrap();
         let handshakes = RingBuf::new("rt_handshakes", 1 << 16).unwrap();
@@ -48,6 +50,7 @@ impl Rig {
         let maps = prog::Maps {
             ports: ports.fd(),
             conns: conns.fd(),
+            clients: clients.fd(),
             remotes: remotes.fd(),
             events: events.fd(),
             handshakes: handshakes.fd(),
@@ -62,6 +65,7 @@ impl Rig {
         Some(Self {
             ports,
             conns,
+            clients,
             remotes,
             events,
             handshakes,
@@ -220,13 +224,17 @@ const PEER_V4: &str = "198.51.100.7:40001";
 const LOCAL_V6: &str = "[2001:db8::1]:51820";
 const PEER_V6: &str = "[2001:db8::7]:40001";
 
-#[test]
-#[cfg_attr(miri, ignore = "system calls")]
-fn datagrams_become_segments_and_back() {
-    let Some(rig) = Rig::new() else { return };
-    rig.ports.insert(&51820u32, &SERVER).unwrap();
+/// Datagrams of the connections from UDP port 51820 to `PEER_V4` and `PEER_V6` become
+/// segments and come back, the connections in the table or in the port's slot.
+fn round_trips(rig: &Rig, slotted: bool) {
+    let (udp_flags, tcp_flags) = if slotted {
+        (SLOT, SLOT_TCP)
+    } else {
+        (SERVER, 0)
+    };
+    rig.ports.insert(&51820u32, &udp_flags).unwrap();
     rig.ports
-        .insert(&1337u32, &prog::delivers_to(51820))
+        .insert(&1337u32, &(prog::delivers_to(51820) | tcp_flags))
         .unwrap();
     for (local, peer) in [(LOCAL_V4, PEER_V4), (LOCAL_V6, PEER_V6)] {
         let (local, peer): (SocketAddr, SocketAddr) =
@@ -242,9 +250,25 @@ fn datagrams_become_segments_and_back() {
             rcv_nxt: rcv,
             ..Conn::default()
         };
-        let current = || rig.conns.get::<_, Conn>(&key).unwrap().unwrap();
+        let set = |conn| {
+            if slotted {
+                rig.clients
+                    .insert(&prog::slot(51820), &Client { conn, key })
+            } else {
+                rig.conns.insert(&key, &conn)
+            }
+            .unwrap();
+        };
+        let current = || -> Conn {
+            if slotted {
+                let client = rig.clients.get::<_, Client>(&prog::slot(51820));
+                client.unwrap().unwrap().conn
+            } else {
+                rig.conns.get(&key).unwrap().unwrap()
+            }
+        };
         for len in [1, 2, 3, 100, 1271, 1400] {
-            rig.conns.insert(&key, &conn(snd, ack)).unwrap();
+            set(conn(snd, ack));
             let data = payload(len);
             let datagram = udp(local, peer, &data);
             let mut packet = datagram.clone();
@@ -268,7 +292,7 @@ fn datagrams_become_segments_and_back() {
             assert_eq!(current().snd_nxt, end);
 
             // The segment, come back, is the datagram again, and acknowledged.
-            rig.conns.insert(&key, &conn(ack, snd)).unwrap();
+            set(conn(ack, snd));
             mirror(&mut packet);
             let replay = packet.clone();
             assert_eq!(rig.ingress.run(&mut packet).unwrap(), NEXT);
@@ -277,9 +301,7 @@ fn datagrams_become_segments_and_back() {
             assert_eq!(packet, expected, "{len} bytes");
             assert_eq!(current().rcv_nxt, end);
             // Once acknowledged, the same segment acknowledges nothing more.
-            rig.conns
-                .insert(&key, &conn(ack, end.wrapping_add(5000)))
-                .unwrap();
+            set(conn(ack, end.wrapping_add(5000)));
             let mut packet = replay;
             assert_eq!(rig.ingress.run(&mut packet).unwrap(), NEXT);
             assert_eq!(current().rcv_nxt, end.wrapping_add(5000));
@@ -287,6 +309,13 @@ fn datagrams_become_segments_and_back() {
         }
     }
     assert_eq!(rig.events(), []);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "system calls")]
+fn datagrams_become_segments_and_back() {
+    let Some(rig) = Rig::new() else { return };
+    round_trips(&rig, false);
 
     // A datagram that fills the 1500-byte MTU would not leave once a segment.
     let (local, peer): (SocketAddr, SocketAddr) =
@@ -294,6 +323,73 @@ fn datagrams_become_segments_and_back() {
     let mut packet = udp(local, peer, &payload(1500 - 28));
     assert_eq!(rig.egress.run(&mut packet).unwrap(), DROP);
     assert_eq!(rig.stat(Stat::TooBig), 1);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "system calls")]
+fn clients_find_their_connection_in_its_slot() {
+    let Some(rig) = Rig::new() else { return };
+    round_trips(&rig, true);
+
+    // Only through the ports' flags, and only for the packets of its key: the others
+    // are of the connection in the table. The one in the slot, still opening, has
+    // those it takes dropped.
+    rig.ports.insert(&40001u32, &REMOTE).unwrap();
+    let flagged = [
+        (51820u32, SLOT),
+        (1337, prog::delivers_to(51820) | SLOT_TCP),
+    ];
+    let unflagged = [(51820u32, 0), (1337, prog::delivers_to(51820))];
+    // Remotes whose keys differ from the packets' in one of the words compared each.
+    let v4: &[&str] = &[
+        "198.51.100.7:40002",
+        "198.51.100.8:40001",
+        "[::c633:6407]:40001",
+        "[2001:db8::ffff:c633:6407]:40001",
+    ];
+    let v6: &[&str] = &[
+        "[2001:db8::7]:40002",
+        "[2001:db8::8]:40001",
+        "[2001:db9::7]:40001",
+    ];
+    for (local, peer, others) in [(LOCAL_V4, PEER_V4, v4), (LOCAL_V6, PEER_V6, v6)] {
+        let (local, peer): (SocketAddr, SocketAddr) =
+            (local.parse().unwrap(), peer.parse().unwrap());
+        let conn = Conn {
+            state: ESTABLISHED,
+            tcp_port: 1337u16.to_be_bytes(),
+            ..Conn::default()
+        };
+        rig.conns.insert(&key(51820, peer), &conn).unwrap();
+        let datagram = udp(local, peer, b"data");
+        let mut segment = datagram.clone();
+        assert_eq!(rig.egress.run(&mut segment).unwrap(), NEXT);
+        mirror(&mut segment);
+        let verdicts = |key, ports: [(u32, u32); 2]| {
+            let conn = Conn {
+                state: SYN_SENT,
+                ..conn
+            };
+            rig.clients
+                .insert(&prog::slot(51820), &Client { conn, key })
+                .unwrap();
+            for (port, value) in ports {
+                rig.ports.insert(&port, &value).unwrap();
+            }
+            let (mut datagram, mut segment) = (datagram.clone(), segment.clone());
+            let egress = rig.egress.run(&mut datagram).unwrap();
+            (egress, rig.ingress.run(&mut segment).unwrap())
+        };
+        let mine = key(51820, peer);
+        assert_eq!(verdicts(mine, flagged), (DROP, DROP));
+        assert_eq!(verdicts(mine, unflagged), (NEXT, NEXT));
+        let others = (others.iter())
+            .map(|other| key(51820, other.parse().unwrap()))
+            .chain([key(51820 + prog::CLIENTS as u16, peer)]);
+        for other in others {
+            assert_eq!(verdicts(other, flagged), (NEXT, NEXT), "{other:?}");
+        }
+    }
 }
 
 #[test]

@@ -75,15 +75,39 @@ pub const ESTABLISHED: u32 = 2;
 
 /// Values of the ports array, by port number. Its UDP datagrams leaving from a port
 /// with `SERVER`, or to one with `REMOTE`, may be a connection's. Segments to a port
-/// with `LISTEN` that are no connection's get their answer from ingress.
+/// with `LISTEN` that are no connection's get their answer from ingress. Datagrams
+/// leaving from a port with `SLOT`, and segments to one with `SLOT_TCP`, may be those
+/// of the connection in the slot of their UDP port, see [`slot`].
 pub const SERVER: u32 = 1;
 pub const REMOTE: u32 = 2;
 pub const LISTEN: u32 = 4;
+pub const SLOT: u32 = 8;
+pub const SLOT_TCP: u32 = 16;
 
 /// For the ports array: segments arriving to TCP port `tcp` are datagrams for local
 /// UDP port `udp`.
 pub fn delivers_to(udp: u16) -> u32 {
     u32::from(u16::from_ne_bytes(udp.to_be_bytes())) << 16
+}
+
+/// A client's established connection, and its key, in the clients array: the programs
+/// find it there without hashing the key, which they check.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Client {
+    pub conn: Conn,
+    pub key: Key,
+}
+
+const CLIENT_KEY: i16 = size_of::<Conn>() as i16;
+/// Slots of the clients array, a power of two: a client has few UDP ports, those of
+/// its WireGuard interfaces.
+pub const CLIENTS: u32 = 256;
+
+/// The slot in the clients array of a connection from UDP port `port`. Its other
+/// connections, and those of the other ports of the slot, stay in the table.
+pub fn slot(port: u16) -> u32 {
+    u32::from(port) % CLIENTS
 }
 
 /// What is copied to userspace: its kind, the length copied, then the packet from its
@@ -135,6 +159,7 @@ pub const STATS: u32 = Stat::TooManyHandshakes as u32 + 1;
 pub struct Maps {
     pub ports: i32,
     pub conns: i32,
+    pub clients: i32,
     pub remotes: i32,
     pub events: i32,
     pub handshakes: i32,
@@ -359,6 +384,43 @@ impl<'a> Gen<'a> {
         a.call(MAP_LOOKUP_ELEM);
         a.jump_if_imm(Cond::Eq, R0, 0, self.next);
         a.load(Size::U32, R0, R0, 0);
+    }
+
+    /// Whether the packet is of the connection in the slot of UDP port `udp`, in network
+    /// order: whether the slot's key is `udp`, the port at `port` in the packet and the
+    /// address at `addr` in its IP header. If so, `R7` = the slot, if not, on to
+    /// `other`; clobbers `R0`-`R5`.
+    fn client(&mut self, family: Family, udp: Reg, port: i16, addr: i16, other: Label) {
+        let a = &mut self.asm;
+        a.mov(R1, udp);
+        a.be(R1, 16);
+        a.and_imm(R1, CLIENTS as i32 - 1);
+        a.store(Size::U32, FP, IDX, R1);
+        self.lookup(self.maps.clients, IDX);
+        self.asm.jump_if_imm(Cond::Eq, R0, 0, other);
+        self.packet(family.l4() + 4, self.next);
+        let a = &mut self.asm;
+        a.load(Size::U16, R1, R0, CLIENT_KEY);
+        a.jump_if(Cond::Ne, R1, udp, other);
+        a.load(Size::U16, R1, R0, CLIENT_KEY + 2);
+        a.load(Size::U16, R3, R2, port);
+        a.jump_if(Cond::Ne, R1, R3, other);
+        if family == Family::V4 {
+            a.load(Size::U64, R1, R0, CLIENT_KEY + 4);
+            a.jump_if_imm(Cond::Ne, R1, 0, other);
+            a.load(Size::U32, R1, R0, CLIENT_KEY + 12);
+            a.jump32_if_imm(Cond::Ne, R1, wire32([0, 0, 0xff, 0xff]), other);
+            a.load(Size::U32, R1, R0, CLIENT_KEY + 16);
+            a.load(Size::U32, R3, R2, ETH + addr);
+            a.jump_if(Cond::Ne, R1, R3, other);
+        } else {
+            for half in 0..2 {
+                a.load(Size::U64, R1, R0, CLIENT_KEY + 4 + 8 * half);
+                a.load(Size::U64, R3, R2, ETH + addr + 8 * half);
+                a.jump_if(Cond::Ne, R1, R3, other);
+            }
+        }
+        a.mov(R7, R0);
     }
 
     /// Writes the address at `addr` in the IP header of the packet at `R2` to the 16
@@ -626,14 +688,17 @@ pub fn egress(maps: &Maps, mtu: u32) -> Vec<Insn> {
 #[allow(clippy::too_many_lines)]
 fn egress_family(g: &mut Gen, family: Family, mtu: i32) {
     let l4 = family.l4();
-    let (keyed, no_conn) = (g.asm.label(), g.asm.label());
+    let a = &mut g.asm;
+    let (slotted, remote, keyed, found, no_conn) =
+        (a.label(), a.label(), a.label(), a.label(), a.label());
     g.packet(l4 + 8, g.next);
     g.ip(family, 17);
     g.asm.load(Size::U16, R8, R2, l4);
     g.asm.load(Size::U16, R9, R2, l4 + 2);
     g.port(R8);
-    g.asm.and_imm(R0, SERVER as i32);
-    g.asm.jump_if_imm(Cond::Ne, R0, 0, keyed);
+    g.asm.jump_if_imm(Cond::Set, R0, SERVER as i32, keyed);
+    g.asm.jump_if_imm(Cond::Set, R0, SLOT as i32, slotted);
+    g.asm.bind(remote);
     g.port(R9);
     g.asm.and_imm(R0, REMOTE as i32);
     g.asm.jump_if_imm(Cond::Eq, R0, 0, g.next);
@@ -650,6 +715,7 @@ fn egress_family(g: &mut Gen, family: Family, mtu: i32) {
     let a = &mut g.asm;
     let (not_established, segmented, unsupported, too_big, failed) =
         (a.label(), a.label(), a.label(), a.label(), a.label());
+    a.bind(found);
     a.load(Size::U32, R1, R7, STATE);
     a.jump_if_imm(Cond::Ne, R1, ESTABLISHED as i32, not_established);
     a.load(Size::U32, R1, R6, SKB_GSO_SEGS);
@@ -724,6 +790,10 @@ fn egress_family(g: &mut Gen, family: Family, mtu: i32) {
     }
     tcp_header(g, family);
     g.asm.jump(g.next);
+
+    g.asm.bind(slotted);
+    g.client(family, R8, l4 + 2, family.destination(), remote);
+    g.asm.jump(found);
 
     let a = &mut g.asm;
     a.bind(no_conn);
@@ -843,8 +913,16 @@ pub fn ingress(maps: &Maps, mtu: u32) -> Vec<Insn> {
 fn ingress_family(g: &mut Gen, family: Family, mtu: u32) {
     let l4 = family.l4();
     let a = &mut g.asm;
-    let (limited, unknown, merged, failed, acked) =
-        (a.label(), a.label(), a.label(), a.label(), a.label());
+    let (slotted, keyed, found, limited, unknown, merged, failed, acked) = (
+        a.label(),
+        a.label(),
+        a.label(),
+        a.label(),
+        a.label(),
+        a.label(),
+        a.label(),
+        a.label(),
+    );
     g.packet(l4 + 20, g.next);
     g.ip(family, 6);
     g.asm.load(Size::U16, R1, R2, l4 + 2);
@@ -854,6 +932,8 @@ fn ingress_family(g: &mut Gen, family: Family, mtu: u32) {
     a.mov(R8, R0);
     a.rsh_imm(R8, 16);
     a.jump_if_imm(Cond::Eq, R8, 0, g.next);
+    a.jump_if_imm(Cond::Set, R9, SLOT_TCP as i32, slotted);
+    a.bind(keyed);
     g.packet(l4 + 20, g.next);
     let a = &mut g.asm;
     a.store(Size::U16, FP, KEY, R8);
@@ -864,6 +944,7 @@ fn ingress_family(g: &mut Gen, family: Family, mtu: u32) {
     let a = &mut g.asm;
     a.mov(R7, R0);
     a.jump_if_imm(Cond::Eq, R7, 0, unknown);
+    a.bind(found);
     a.load(Size::U32, R1, R7, STATE);
     a.jump_if_imm(Cond::Ne, R1, ESTABLISHED as i32, limited);
     g.packet(l4 + 20, g.next);
@@ -984,6 +1065,13 @@ fn ingress_family(g: &mut Gen, family: Family, mtu: u32) {
         a.call(SKB_STORE_BYTES);
     }
     g.asm.jump(g.next);
+
+    g.asm.bind(slotted);
+    g.client(family, R8, l4, family.source(), keyed);
+    let a = &mut g.asm;
+    // Where the conversion reads the UDP port.
+    a.store(Size::U16, FP, KEY, R8);
+    a.jump(found);
 
     // The connection's other segments, for userspace: so many a second, which whoever
     // guessed its ports and floods it cannot outdo.

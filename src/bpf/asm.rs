@@ -40,11 +40,12 @@ pub enum Size {
     U64 = 0x18,
 }
 
-/// Jump conditions; `S` ones compare as signed.
+/// Jump conditions; `S` ones compare as signed, `Set` tests for bits in common.
 #[derive(Clone, Copy)]
 pub enum Cond {
     Eq = 0x10,
     Gt = 0x20,
+    Set = 0x40,
     Ne = 0x50,
     Le = 0xb0,
     Sle = 0xd0,
@@ -283,6 +284,7 @@ mod tests {
         asm.or(R1, R2);
         asm.xor(R3, R4);
         asm.jump32_if(Cond::Eq, R5, R0, start);
+        asm.jump_if_imm(Cond::Set, R6, 8, start);
         let insns = asm.finish();
         assert_eq!(
             (insns[0].code, insns[0].regs, insns[0].imm),
@@ -312,5 +314,9 @@ mod tests {
         assert_eq!((insns[8].code, insns[8].regs), (0x4f, 0x21));
         assert_eq!((insns[9].code, insns[9].regs), (0xaf, 0x43));
         assert_eq!((insns[10].code, insns[10].regs), (0x1e, 0x05));
+        assert_eq!(
+            (insns[11].code, insns[11].regs, insns[11].imm),
+            (0x45, 6, 8)
+        );
     }
 }

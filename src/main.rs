@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use std::ptr;
 use std::time::{Duration, Instant};
 
-use bpf::prog::{self, Conn, Key, Stat};
+use bpf::prog::{self, Client, Conn, Key, Stat};
 use bpf::ringbuf::RingBuf;
 use bpf::{Map, Program};
 use packet::Segment;
@@ -139,6 +139,7 @@ fn resolve(remote: &str) -> Result<Vec<SocketAddr>, String> {
 struct System {
     ports: Map,
     conns: Map,
+    clients: Map,
     remotes: Map,
     raw: net::Raw,
     reserved: HashMap<u16, OwnedFd>,
@@ -159,6 +160,14 @@ impl Kernel for System {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,
         }
+    }
+
+    fn client(&self, slot: u32) -> io::Result<Option<Client>> {
+        self.clients.get(&slot)
+    }
+
+    fn set_client(&mut self, slot: u32, client: &Client) -> io::Result<()> {
+        self.clients.insert(&slot, client)
     }
 
     fn set_port(&mut self, port: u16, value: u32) -> io::Result<()> {
@@ -356,6 +365,7 @@ fn acknowledge(ticker: &OwnedFd) {
 fn run(args: Args) -> io::Result<()> {
     let ports = Map::array::<u32>("rt_ports", 1 << 16)?;
     let conns = Map::hash::<Key, Conn>("rt_conns", CONNS)?;
+    let clients = Map::array::<Client>("rt_clients", prog::CLIENTS)?;
     let remotes = Map::hash::<Key, u8>("rt_remotes", REMOTES)?;
     let events = RingBuf::new("rt_events", EVENTS)?;
     let handshakes = RingBuf::new("rt_handshakes", HANDSHAKES)?;
@@ -366,6 +376,7 @@ fn run(args: Args) -> io::Result<()> {
     let maps = prog::Maps {
         ports: ports.fd(),
         conns: conns.fd(),
+        clients: clients.fd(),
         remotes: remotes.fd(),
         events: events.fd(),
         handshakes: handshakes.fd(),
@@ -387,6 +398,7 @@ fn run(args: Args) -> io::Result<()> {
     let system = System {
         ports,
         conns,
+        clients,
         remotes,
         raw: net::Raw::new(args.mark)?,
         reserved: HashMap::new(),

@@ -25,7 +25,7 @@ WireGuard ── UDP ──► [egress: UDP → TCP] ══ fake TCP ══ NAT 
   handshake does not wait for its own retry.
 - No TUN interface, no routes, no NAT rules to set up: WireGuard's endpoint is the
   server itself.
-- One static binary of about 590 KB, `libc` as only dependency.
+- One static binary of about 600 KB, `libc` as only dependency.
 
 ## How it works
 
@@ -49,6 +49,13 @@ and ingress hooks (tcx), and fills the maps they read:
   daemon through a ring buffer and is dropped: the kernel's own TCP never sees it, so
   never resets a connection it knows nothing of. The daemon sends its segments through
   raw sockets.
+
+The programs find connections in a hash table, by the local UDP port and the remote
+address and port. A client's, once established, moves to an array, to the slot of its
+UDP port, where they find it without hashing the key, which they only check. That
+saves about a fifth of what they spend on a packet: 70 ns of a datagram's 300, 40 of
+a segment's 200, on the VMs of the performance section. A server's connections stay
+in the table, and so do a client's others from the same port.
 
 Checksums: WireGuard leaves its UDP checksum to the network card
 (`CHECKSUM_PARTIAL`), which sums from where the UDP header started, now 12 bytes
@@ -280,8 +287,8 @@ looks invalid to the router, and that the client connects again after the server
 restarts and after the router loses its state.
 
 The programs are written out in [`src/bpf/prog.rs`](src/bpf/prog.rs), through a small
-assembler, rather than built with a compiler toolchain and loaded by a library: 638
-instructions out, 2250 in, SipHash among them.
+assembler, rather than built with a compiler toolchain and loaded by a library: 707
+instructions out, 2329 in, SipHash among them.
 
 ## License
 

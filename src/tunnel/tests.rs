@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::bpf::prog::MAX_PUNTS;
 
 /// Maps and sockets as plain collections; segments sent pile up in `sent`.
 struct Fake {
     conns: HashMap<Key, Conn>,
+    clients: HashMap<u32, Client>,
     ports: HashMap<u16, u32>,
     remotes: HashSet<Key>,
     reserved: HashSet<u16>,
@@ -24,6 +24,7 @@ impl Fake {
     fn new(random: u32) -> Self {
         Self {
             conns: HashMap::new(),
+            clients: HashMap::new(),
             ports: HashMap::new(),
             remotes: HashSet::new(),
             reserved: HashSet::new(),
@@ -57,6 +58,15 @@ impl Kernel for Fake {
 
     fn remove_conn(&mut self, key: &Key) -> io::Result<()> {
         self.conns.remove(key);
+        Ok(())
+    }
+
+    fn client(&self, slot: u32) -> io::Result<Option<Client>> {
+        Ok(self.clients.get(&slot).copied())
+    }
+
+    fn set_client(&mut self, slot: u32, client: &Client) -> io::Result<()> {
+        self.clients.insert(slot, *client);
         Ok(())
     }
 
@@ -141,18 +151,23 @@ fn whole(src: &str, dst: &str, payload: &[u8]) -> Vec<u8> {
 }
 
 /// What the ingress program does with `segment`, as `tunnel` sees it: hands over a
-/// connection's; of one of none to a listening port, answers a SYN, hands over the
-/// handshake an acknowledgment of the cookie completes, resets other acknowledgments
-/// in the tunnel's name; drops the others.
+/// connection's, in its slot or in the table; of one of none to a listening port,
+/// answers a SYN, hands over the handshake an acknowledgment of the cookie completes,
+/// resets other acknowledgments in the tunnel's name; drops the others.
 fn ingress(tunnel: &mut Tunnel<Fake>, segment: &Segment, now: Instant) {
     let port = segment.dst.port();
     let packet = packet::build(segment, &[], 1500);
-    let known = (tunnel.delivers.get(&port))
-        .is_some_and(|&udp| tunnel.kernel.conns.contains_key(&key(udp, segment.src)));
+    let value = tunnel.kernel.ports.get(&port).copied().unwrap_or(0);
+    let known = (tunnel.delivers.get(&port)).is_some_and(|&udp| {
+        let key = key(udp, segment.src);
+        let slot = tunnel.kernel.clients.get(&prog::slot(udp));
+        value & SLOT_TCP != 0 && slot.is_some_and(|client| client.key == key)
+            || tunnel.kernel.conns.contains_key(&key)
+    });
     if known {
         return tunnel.event(EVENT_SEGMENT, &packet, now);
     }
-    if (tunnel.kernel.ports.get(&port)).is_none_or(|value| value & LISTEN == 0) {
+    if value & LISTEN == 0 {
         return;
     }
     let reply = |seq, ack, flags| Segment {
@@ -228,7 +243,7 @@ impl Pair {
 
     fn client_conn(&mut self) -> Conn {
         let key = key(51820, SERVER_ADDR.parse().unwrap());
-        self.client.kernel().conns[&key]
+        self.client.load(&key).unwrap().unwrap()
     }
 
     fn server_conn(&mut self) -> Option<Conn> {
@@ -270,6 +285,76 @@ fn the_handshake_establishes_both_ends() {
         pair.server.kernel().ports[&1337],
         prog::delivers_to(51820) | LISTEN
     );
+}
+
+#[test]
+fn established_clients_move_to_the_slot_of_their_udp_port() {
+    let mut pair = Pair::new();
+    pair.connect();
+    let key = key(51820, SERVER_ADDR.parse().unwrap());
+    let kernel = pair.client.kernel();
+    assert!(kernel.conns.is_empty());
+    let client = kernel.clients[&prog::slot(51820)];
+    assert_eq!((client.key, client.conn.state), (key, ESTABLISHED));
+    assert_eq!(kernel.ports[&51820], SLOT);
+    assert_eq!(kernel.ports[&40001], prog::delivers_to(51820) | SLOT_TCP);
+    // Out of it while it connects again, back once connected.
+    let rst = Segment {
+        src: SERVER_ADDR.parse().unwrap(),
+        dst: "192.168.1.10:40001".parse().unwrap(),
+        seq: client.conn.rcv_nxt,
+        ack: 0,
+        flags: RST,
+        len: 0,
+    };
+    pair.client
+        .event(EVENT_SEGMENT, &packet::build(&rst, &[], 1500), pair.now);
+    let kernel = pair.client.kernel();
+    assert_eq!((kernel.ports[&51820], kernel.ports[&40001]), (0, 0));
+    assert_eq!(kernel.conns[&key].state, SYN_SENT);
+    pair.exchange();
+    let kernel = pair.client.kernel();
+    assert!(kernel.conns.is_empty());
+    let client = kernel.clients[&prog::slot(51820)];
+    assert_eq!(client.conn.tcp_port, 40002u16.to_be_bytes());
+    assert_eq!(kernel.ports[&51820], SLOT);
+    assert_eq!(kernel.ports[&40002], prog::delivers_to(51820) | SLOT_TCP);
+}
+
+#[test]
+fn connections_the_slot_cannot_take_stay_in_the_table() {
+    let mut pair = Pair::new();
+    let other = "198.51.100.8:1337";
+    pair.client.config.remotes.push(other.parse().unwrap());
+    pair.connect();
+    // To another remote from the same UDP port, and from another port of the slot.
+    pair.client
+        .event(EVENT_FLOW, &datagram(LAN, other), pair.now);
+    pair.client.event(
+        EVENT_FLOW,
+        &datagram("192.168.1.10:52076", SERVER_ADDR),
+        pair.now,
+    );
+    pair.exchange();
+    let kernel = pair.client.kernel();
+    assert_eq!(kernel.clients.len(), 1);
+    assert_eq!(kernel.conns.len(), 2);
+    assert!(kernel.conns.values().all(|conn| conn.state == ESTABLISHED));
+    assert_eq!(kernel.ports.get(&52076), None);
+    // All three answered, none connects again.
+    for _ in 0..4 {
+        pair.after(5);
+        pair.exchange();
+    }
+    assert_eq!(pair.client.kernel().next_port, 40003);
+
+    // Nor does that of a port that is a server's too, which the programs look for in
+    // the table.
+    let mut pair = Pair::new();
+    pair.client.port(51820, |value| value | SERVER).unwrap();
+    pair.connect();
+    assert!(pair.client.kernel().clients.is_empty());
+    assert_eq!(pair.client_conn().state, ESTABLISHED);
 }
 
 #[test]
@@ -537,6 +622,11 @@ fn a_full_table_resets_handshakes() {
     assert_eq!(pair.server.sources.len(), 1);
 }
 
+/// Whether the programs look for no connection of `tunnel` in a slot.
+fn no_slot(tunnel: &Tunnel<Fake>) -> bool {
+    (tunnel.kernel.ports.values()).all(|value| value & (SLOT | SLOT_TCP) == 0)
+}
+
 #[test]
 fn idle_clients_close() {
     let mut pair = Pair::new();
@@ -546,6 +636,7 @@ fn idle_clients_close() {
         pair.exchange();
     }
     assert_eq!(pair.client.kernel().conns.len(), 0);
+    assert!(no_slot(&pair.client));
     assert_eq!(pair.client.kernel().reserved.len(), 0);
     assert!(pair.server_conn().is_none(), "reset by the client");
 }
@@ -556,6 +647,7 @@ fn shutdown_resets_peers() {
     pair.connect();
     pair.client.shutdown();
     assert_eq!(pair.client.kernel().conns.len(), 0);
+    assert!(no_slot(&pair.client));
     pair.exchange();
     assert!(pair.server_conn().is_none());
 }

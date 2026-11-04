@@ -12,8 +12,8 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use crate::bpf::prog::{
-    self, Conn, ESTABLISHED, EVENT_FLOW, EVENT_HANDSHAKE, EVENT_SEGMENT, Key, LISTEN, MAX_PUNTS,
-    REMOTE, SERVER, SYN_SENT,
+    self, Client, Conn, ESTABLISHED, EVENT_FLOW, EVENT_HANDSHAKE, EVENT_SEGMENT, Key, LISTEN,
+    MAX_PUNTS, REMOTE, SERVER, SLOT, SLOT_TCP, SYN_SENT,
 };
 use crate::packet::{self, ACK, FIN, PSH, RST, SYN, Segment};
 
@@ -22,6 +22,9 @@ pub trait Kernel {
     fn conn(&self, key: &Key) -> io::Result<Option<Conn>>;
     fn set_conn(&mut self, key: &Key, conn: &Conn) -> io::Result<()>;
     fn remove_conn(&mut self, key: &Key) -> io::Result<()>;
+    /// Slot `slot` of the clients array, see [`prog::slot`].
+    fn client(&self, slot: u32) -> io::Result<Option<Client>>;
+    fn set_client(&mut self, slot: u32, client: &Client) -> io::Result<()>;
     /// The programs' value for `port`, see [`prog::SERVER`].
     fn set_port(&mut self, port: u16, value: u32) -> io::Result<()>;
     fn add_remote(&mut self, key: &Key) -> io::Result<()>;
@@ -76,6 +79,8 @@ struct Flow {
     local: IpAddr,
     udp_port: u16,
     tcp_port: u16,
+    /// The slot of the clients array its connection is in, if any: see `place`.
+    slot: Option<u32>,
     isn: u32,
     /// When the attempt or the connection started.
     since: Instant,
@@ -107,6 +112,7 @@ impl Flow {
             local,
             udp_port,
             tcp_port: 0,
+            slot: None,
             isn: 0,
             since: now,
             heard: now,
@@ -260,6 +266,7 @@ impl<K: Kernel> Tunnel<K> {
 
     /// Starts an attempt from a new port, leaving the previous one, if any.
     fn connect(&mut self, key: Key, now: Instant) {
+        self.try_io(|t| t.unslot(key));
         let Some(flow) = self.flows.get(&key) else {
             return;
         };
@@ -339,7 +346,7 @@ impl<K: Kernel> Tunnel<K> {
             return;
         };
         let key = key(udp, segment.src);
-        let Some(flow) = self.flows.get_mut(&key) else {
+        let Some(flow) = self.flows.get(&key) else {
             return;
         };
         if flow.tcp_port != segment.dst.port() {
@@ -349,11 +356,12 @@ impl<K: Kernel> Tunnel<K> {
         // At the sequence number next expected only, which anyone but the peer would
         // have to guess (RFC 5961, and see `prog::WINDOW`).
         if ends && flow.state == State::Established {
-            match self.kernel.conn(&key) {
+            match self.load(&key) {
                 Ok(Some(conn)) if conn.rcv_nxt == segment.seq => {}
                 _ => return debug!("{}: end out of sequence, ignored", flow.remote),
             }
         }
+        let flow = self.flows.get_mut(&key).expect("a flow");
         match (flow.role, flow.state) {
             (Role::Client, State::SynSent) => {
                 if segment.has(SYN | ACK) && segment.ack == flow.isn.wrapping_add(1) {
@@ -417,8 +425,46 @@ impl<K: Kernel> Tunnel<K> {
             rcv_nxt: rcv,
             ..Conn::default()
         };
-        self.try_io(|t| t.kernel.set_conn(&key, &conn));
+        self.try_io(|t| t.place(key, &conn));
         self.send(&ack);
+    }
+
+    /// Keeps an established client connection in the slot of its UDP port, where the
+    /// programs find it without hashing its key, unless the slot is taken or the port
+    /// is a server's too, whose datagrams they look for in the table: in the table
+    /// then. The slot is written before the programs look there.
+    fn place(&mut self, key: Key, conn: &Conn) -> io::Result<()> {
+        let flow = &self.flows[&key];
+        let (udp, tcp, slot) = (flow.udp_port, flow.tcp_port, prog::slot(flow.udp_port));
+        let server = (self.ports.get(&udp)).is_some_and(|value| value & SERVER != 0);
+        if server || self.flows.values().any(|flow| flow.slot == Some(slot)) {
+            return self.kernel.set_conn(&key, conn);
+        }
+        self.kernel.set_client(slot, &Client { conn: *conn, key })?;
+        self.flows.get_mut(&key).expect("a flow").slot = Some(slot);
+        self.port(udp, |value| value | SLOT)?;
+        self.port(tcp, |value| value | SLOT_TCP)?;
+        self.kernel.remove_conn(&key)
+    }
+
+    /// Has the programs no longer look for a client connection in its slot, if there:
+    /// before it changes, as a slot is written only while they cannot reach it.
+    fn unslot(&mut self, key: Key) -> io::Result<()> {
+        let Some(flow) = (self.flows.get_mut(&key)).filter(|flow| flow.slot.is_some()) else {
+            return Ok(());
+        };
+        flow.slot = None;
+        let (udp, tcp) = (flow.udp_port, flow.tcp_port);
+        self.port(udp, |value| value & !SLOT)?;
+        self.port(tcp, |value| value & !SLOT_TCP)
+    }
+
+    /// The connection as the programs left it, in its slot or in the table.
+    fn load(&self, key: &Key) -> io::Result<Option<Conn>> {
+        match self.flows.get(key).and_then(|flow| flow.slot) {
+            Some(slot) => Ok(self.kernel.client(slot)?.map(|client| client.conn)),
+            None => self.kernel.conn(key),
+        }
     }
 
     /// Sends the datagrams kept while the connection opened: sent sooner, they could
@@ -427,7 +473,7 @@ impl<K: Kernel> Tunnel<K> {
         if self.flows[&key].pending.is_empty() {
             return;
         }
-        let rcv = match self.kernel.conn(&key) {
+        let rcv = match self.load(&key) {
             Ok(Some(conn)) => conn.rcv_nxt,
             _ => return,
         };
@@ -509,7 +555,7 @@ impl<K: Kernel> Tunnel<K> {
 
     /// Answers a bare acknowledgment with the connection's latest numbers.
     fn answer(&mut self, key: Key) {
-        let Ok(Some(conn)) = self.kernel.conn(&key) else {
+        let Ok(Some(conn)) = self.load(&key) else {
             return;
         };
         let flow = &self.flows[&key];
@@ -518,6 +564,7 @@ impl<K: Kernel> Tunnel<K> {
     }
 
     fn forget(&mut self, key: Key) {
+        self.try_io(|t| t.unslot(key));
         let Some(flow) = self.flows.remove(&key) else {
             return;
         };
@@ -582,7 +629,7 @@ impl<K: Kernel> Tunnel<K> {
             return;
         }
 
-        let conn = match self.kernel.conn(&key) {
+        let conn = match self.load(&key) {
             Ok(Some(conn)) => conn,
             Ok(None) => return self.forget(key),
             Err(e) => return warn!("kernel: {e}"),
@@ -665,7 +712,7 @@ impl<K: Kernel> Tunnel<K> {
     pub fn shutdown(&mut self) {
         let keys: Vec<Key> = self.flows.keys().copied().collect();
         for key in keys {
-            if let Ok(Some(conn)) = self.kernel.conn(&key) {
+            if let Ok(Some(conn)) = self.load(&key) {
                 let flow = self.flows.get_mut(&key).expect("a flow");
                 (flow.snd, flow.rcv) = (conn.snd_nxt, conn.rcv_nxt);
             }
