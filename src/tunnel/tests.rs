@@ -109,6 +109,7 @@ fn config() -> Config {
         keepalive: Duration::from_secs(5),
         timeout: Duration::from_secs(15),
         idle: Duration::from_secs(180),
+        per_source: 8,
     }
 }
 
@@ -497,7 +498,7 @@ fn handshake(pair: &mut Pair, src: &str) -> u8 {
 #[test]
 fn one_source_keeps_so_many_connections() {
     let mut pair = Pair::new();
-    for port in 0..SOURCE_CONNS {
+    for port in 0..pair.server.config.per_source {
         assert_eq!(
             handshake(&mut pair, &format!("192.0.2.1:{}", 1000 + port)),
             ACK
@@ -511,9 +512,10 @@ fn one_source_keeps_so_many_connections() {
     pair.server
         .event(EVENT_SEGMENT, &packet::build(&rst, &[]), pair.now);
     assert_eq!(handshake(&mut pair, "192.0.2.1:2000"), ACK);
-    assert_eq!(pair.server.kernel().conns.len(), SOURCE_CONNS as usize + 1);
+    let per_source = pair.server.config.per_source as usize;
+    assert_eq!(pair.server.kernel().conns.len(), per_source + 1);
     // An IPv6 source is a /64.
-    for port in 0..SOURCE_CONNS {
+    for port in 0..pair.server.config.per_source {
         handshake(&mut pair, &format!("[2001:db8::1]:{}", 1000 + port));
     }
     assert_eq!(handshake(&mut pair, "[2001:db8::2]:1000"), RST);

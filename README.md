@@ -71,12 +71,12 @@ parity, which tells an acknowledgment's period from the one before. Floods of SY
 of segments of no connection never reach the daemon: the program answers each once,
 as Linux's TCP would. Acknowledgments of cookies reach it through a buffer of their
 own, 10 a second from one source, an IPv4 address or an IPv6 /64, which keeps 8
-connections at most, shared by the hosts behind one NAT: enough for 4 WireGuard links
-to a server, each opened again meanwhile. A connection hands the daemon 8 segments a
-second that are not its data, which its probes and their answers need. A source can
-neither starve the others of handshakes nor drown the daemon; it takes 512 of them,
-with real addresses, to fill the 4096 connections of the table, after which no other
-host connects until they go.
+connections at most (`--per-source`), shared by the hosts behind one NAT: enough for 4
+WireGuard links to a server, each opened again meanwhile. A connection hands the
+daemon 8 segments a second that are not its data, which its probes and their answers
+need. A source can neither starve the others of handshakes nor drown the daemon; it
+takes 512 of them, with real addresses, to fill the 4096 connections of the table,
+after which no other host connects until they go.
 
 A reset or a FIN ends a connection only at the sequence number expected next, which
 data moves only when it acknowledges what was sent, and a SYN gets a challenge ACK
@@ -94,6 +94,7 @@ rustytun [--listen TCP:UDP]... [--remote HOST:PORT]... [options]
   --keepalive SECS   silence after which clients probe their server, 5 by default
   --timeout SECS     silence after which a connection is given up, 15 by default
   --idle SECS        time without datagrams after which clients close, 180 by default
+  --per-source N     connections a server keeps from an address or IPv6 /64, 8 by default
   --mark MARK        firewall mark of the segments rustytun sends itself, 0 by default
 ```
 

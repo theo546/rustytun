@@ -47,15 +47,15 @@ pub struct Config {
     pub timeout: Duration,
     /// Time without datagrams after which a client closes its connection.
     pub idle: Duration,
+    /// The connections a server keeps from one source, see [`source_of`]: a host needs
+    /// one per WireGuard interface, two while it reconnects, and the hosts behind one
+    /// NAT share them. The fewer, the more sources it takes to fill the table.
+    pub per_source: u32,
 }
 
 /// SYNs of an attempt, a second apart, before the next attempt from another port.
 const SYN_INTERVAL: Duration = Duration::from_secs(1);
 const SYN_TRIES: u32 = 4;
-/// The connections one source keeps, see [`source_of`]: a host needs one per WireGuard
-/// interface, two while it reconnects, and the hosts behind one NAT share them. The
-/// fewer, the more sources it takes to fill the table.
-const SOURCE_CONNS: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Role {
@@ -452,8 +452,8 @@ impl<K: Kernel> Tunnel<K> {
     /// Counts a connection from `ip`, unless its source has as many as it may.
     fn admit(&mut self, ip: IpAddr) -> bool {
         let conns = self.sources.entry(source_of(ip)).or_insert(0);
-        if *conns == SOURCE_CONNS {
-            debug!("{ip}: refused, its source has {SOURCE_CONNS} connections already");
+        if *conns == self.config.per_source {
+            debug!("{ip}: refused, its source has {conns} connections already");
             return false;
         }
         *conns += 1;

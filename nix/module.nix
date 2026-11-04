@@ -33,6 +33,8 @@ let
       (toString cfg.timeout)
       "--idle"
       (toString cfg.idle)
+      "--per-source"
+      (toString cfg.perSource)
       "--mark"
       (toString cfg.mark)
     ];
@@ -134,6 +136,15 @@ in
       type = lib.types.ints.positive;
       default = 180;
       description = "Seconds without datagrams after which a client closes its connection.";
+    };
+
+    perSource = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 8;
+      description = ''
+        Connections a server keeps from one source, an address or an IPv6 /64, which
+        the hosts behind one NAT share: two per WireGuard link while it reconnects.
+      '';
     };
 
     mark = lib.mkOption {

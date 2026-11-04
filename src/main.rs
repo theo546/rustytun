@@ -33,6 +33,7 @@ usage: rustytun [--listen TCP:UDP]... [--remote HOST:PORT]... [options]
   --keepalive SECS   silence after which clients probe their server, 5 by default
   --timeout SECS     silence after which a connection is given up, 15 by default
   --idle SECS        time without datagrams after which clients close, 180 by default
+  --per-source N     connections a server keeps from an address or IPv6 /64, 8 by default
   --mark MARK        firewall mark of the segments rustytun sends itself, 0 by default";
 
 /// Connections at most, all of them together.
@@ -62,6 +63,7 @@ fn parse() -> Result<Args, String> {
         keepalive: Duration::from_secs(5),
         timeout: Duration::from_secs(15),
         idle: Duration::from_secs(180),
+        per_source: 8,
     };
     let (mut interfaces, mut mark) = (Vec::new(), 0);
     let mut args = std::env::args().skip(1);
@@ -101,6 +103,9 @@ fn parse() -> Result<Args, String> {
             "--keepalive" => config.keepalive = secs(&value)?,
             "--timeout" => config.timeout = secs(&value)?,
             "--idle" => config.idle = secs(&value)?,
+            "--per-source" => {
+                config.per_source = value.parse().ok().filter(|&n| n > 0).ok_or_else(invalid)?;
+            }
             "--mark" => mark = value.parse().map_err(|_| invalid())?,
             _ => return Err(format!("unknown option {arg}")),
         }
