@@ -162,6 +162,23 @@ pub fn reserve(addr: SocketAddr) -> io::Result<(OwnedFd, u16)> {
     Ok((fd, port))
 }
 
+/// A free port on `local`, held as `reserve` holds it, but none `taken`: the kernel
+/// gives out ports bound to other addresses.
+pub fn reserve_except(
+    local: IpAddr,
+    mut taken: impl FnMut(u16) -> bool,
+) -> io::Result<(OwnedFd, u16)> {
+    // Those passed over stay bound until one is not, so that the kernel moves on.
+    let mut passed = Vec::new();
+    loop {
+        let (fd, port) = reserve(SocketAddr::new(local, 0))?;
+        if !taken(port) {
+            return Ok((fd, port));
+        }
+        passed.push(fd);
+    }
+}
+
 /// A UDP socket connected to `to`, routed as the routing tables say for packets with
 /// `mark`.
 fn routed(to: SocketAddr, mark: u32) -> io::Result<OwnedFd> {
@@ -250,6 +267,24 @@ mod tests {
         assert_ne!(port, 0);
         let again = reserve(SocketAddr::new([127, 0, 0, 1].into(), port));
         assert_eq!(again.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[cfg_attr(miri, ignore = "system calls")]
+    #[test]
+    fn ports_taken_are_passed_over() {
+        let local = IpAddr::from([127, 0, 0, 1]);
+        let mut given = Vec::new();
+        let (_fd, port) = reserve_except(local, |port| {
+            for &before in &given {
+                let again = reserve(SocketAddr::new(local, before));
+                assert_eq!(again.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+            }
+            given.push(port);
+            given.len() < 4
+        })
+        .unwrap();
+        assert_eq!(given.len(), 4);
+        assert_eq!(given[3], port);
     }
 
     #[cfg_attr(miri, ignore = "system calls")]

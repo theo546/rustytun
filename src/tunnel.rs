@@ -29,7 +29,8 @@ pub trait Kernel {
     fn set_port(&mut self, port: u16, value: u32) -> io::Result<()>;
     fn add_remote(&mut self, key: &Key) -> io::Result<()>;
     /// A free TCP port on `local`, which no other socket of the host gets until
-    /// released.
+    /// released, and not one reserved on another address: the programs know a port by
+    /// its number alone.
     fn reserve(&mut self, local: IpAddr) -> io::Result<u16>;
     fn release(&mut self, port: u16);
     /// The address the host sends from to reach `to`.

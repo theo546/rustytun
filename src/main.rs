@@ -179,7 +179,7 @@ impl Kernel for System {
     }
 
     fn reserve(&mut self, local: IpAddr) -> io::Result<u16> {
-        let (fd, port) = net::reserve(SocketAddr::new(local, 0))?;
+        let (fd, port) = net::reserve_except(local, |port| self.reserved.contains_key(&port))?;
         self.reserved.insert(port, fd);
         Ok(port)
     }
