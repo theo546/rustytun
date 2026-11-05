@@ -34,7 +34,8 @@ usage: rustytun [--listen TCP:UDP]... [--remote HOST:PORT]... [options]
   --timeout SECS     silence after which a connection is given up, 15 by default
   --idle SECS        time without datagrams after which clients close, 180 by default
   --per-source N     connections a server keeps from an address or IPv6 /64, 8 by default
-  --mark MARK        firewall mark of the segments rustytun sends itself, 0 by default";
+  --mark MARK        firewall mark of the segments rustytun sends itself, 0 by default
+  --offload-checksum leave segments' checksums to the card, which only some get right";
 
 /// Connections at most, all of them together.
 const CONNS: u32 = 4096;
@@ -54,6 +55,7 @@ struct Args {
     config: Config,
     interfaces: Vec<String>,
     mark: u32,
+    offload: bool,
 }
 
 fn parse() -> Result<Args, String> {
@@ -65,7 +67,7 @@ fn parse() -> Result<Args, String> {
         idle: Duration::from_secs(180),
         per_source: 8,
     };
-    let (mut interfaces, mut mark) = (Vec::new(), 0);
+    let (mut interfaces, mut mark, mut offload) = (Vec::new(), 0, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
@@ -115,6 +117,7 @@ fn parse() -> Result<Args, String> {
                 let value = value()?;
                 mark = value.parse().map_err(|_| invalid(&value))?;
             }
+            "--offload-checksum" => offload = true,
             _ => return Err(format!("unknown option {arg}")),
         }
     }
@@ -133,6 +136,7 @@ fn parse() -> Result<Args, String> {
         config,
         interfaces,
         mark,
+        offload,
     })
 }
 
@@ -228,10 +232,10 @@ struct Attached {
     _links: [OwnedFd; 2],
 }
 
-fn attach(name: &str, maps: &prog::Maps) -> io::Result<Attached> {
+fn attach(name: &str, maps: &prog::Maps, offload: bool) -> io::Result<Attached> {
     let with_name = |e: io::Error| io::Error::new(e.kind(), format!("{name}: {e}"));
     let (index, mtu) = (net::interface(name)?, net::mtu(name).map_err(with_name)?);
-    let egress = Program::load("rustytun_out", &prog::egress(maps, mtu))?;
+    let egress = Program::load("rustytun_out", &prog::egress(maps, mtu, offload))?;
     let ingress = Program::load("rustytun_in", &prog::ingress(maps, mtu))?;
     Ok(Attached {
         name: name.to_owned(),
@@ -426,7 +430,7 @@ fn run(args: Args) -> io::Result<()> {
         args.interfaces
     };
     let mut attached = (interfaces.iter())
-        .map(|name| attach(name, &maps))
+        .map(|name| attach(name, &maps, args.offload))
         .collect::<io::Result<Vec<_>>>()?;
     for (tcp, udp) in listen {
         info!("listening on TCP port {tcp}, for UDP port {udp}");
@@ -502,7 +506,7 @@ fn run(args: Args) -> io::Result<()> {
                     }
                     if now - rechecked >= RECHECK {
                         rechecked = now;
-                        recheck(&mut attached, &maps);
+                        recheck(&mut attached, &maps, args.offload);
                     }
                 }
             }
@@ -512,7 +516,7 @@ fn run(args: Args) -> io::Result<()> {
 
 /// Attaches the programs again to interfaces replaced since, as a new interface of
 /// the same name has none, and to those whose MTU changed.
-fn recheck(attached: &mut [Attached], maps: &prog::Maps) {
+fn recheck(attached: &mut [Attached], maps: &prog::Maps, offload: bool) {
     for slot in attached {
         let (Ok(index), Ok(mtu)) = (net::interface(&slot.name), net::mtu(&slot.name)) else {
             continue;
@@ -520,7 +524,7 @@ fn recheck(attached: &mut [Attached], maps: &prog::Maps) {
         if (index, mtu) == (slot.index, slot.mtu) {
             continue;
         }
-        match attach(&slot.name.clone(), maps) {
+        match attach(&slot.name.clone(), maps, offload) {
             Ok(new) => {
                 info!("{}: changed, programs attached again", slot.name);
                 *slot = new;

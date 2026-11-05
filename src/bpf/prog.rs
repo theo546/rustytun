@@ -672,21 +672,22 @@ fn wire32(bytes: [u8; 4]) -> i32 {
 /// The UDP datagrams of established connections leave as TCP segments, unless larger
 /// than `mtu` then; those to a remote from a port without a connection go to
 /// userspace, which opens one, and so do the first of a connection opening, which it
-/// sends once open.
-pub fn egress(maps: &Maps, mtu: u32) -> Vec<Insn> {
+/// sends once open. `offload` leaves their checksum to the card: see where room is made
+/// for the TCP header.
+pub fn egress(maps: &Maps, mtu: u32, offload: bool) -> Vec<Insn> {
     let mut g = Gen::new(maps);
     let v6 = g.asm.label();
     let mtu = i32::try_from(mtu).unwrap_or(i32::MAX - 2);
     g.prologue(v6);
-    egress_family(&mut g, Family::V4, mtu);
+    egress_family(&mut g, Family::V4, mtu, offload);
     g.asm.bind(v6);
-    egress_family(&mut g, Family::V6, mtu);
+    egress_family(&mut g, Family::V6, mtu, offload);
     g.epilogue(true);
     g.asm.finish()
 }
 
 #[allow(clippy::too_many_lines)]
-fn egress_family(g: &mut Gen, family: Family, mtu: i32) {
+fn egress_family(g: &mut Gen, family: Family, mtu: i32, offload: bool) {
     let l4 = family.l4();
     let a = &mut g.asm;
     let (slotted, remote, keyed, found, no_conn) =
@@ -767,11 +768,14 @@ fn egress_family(g: &mut Gen, family: Family, mtu: i32) {
 
     // Room for the TCP header. As for a tunnel's outer header, it marks the packet
     // encapsulated with its transport header past the room, which makes drivers
-    // checksum it the generic way, or in software: see `tcp_header`.
+    // checksum it the generic way, or in software: see `tcp_header`. With `offload`,
+    // the packet stays unmarked, its checksum left to cards that sum from where told,
+    // as virtio's, which hand it to the hypervisor.
+    let marked = family.encap() | ADJ_ROOM_ENCAP_L4_UDP;
     a.mov(R1, R6);
     a.mov_imm(R2, GROWTH);
     a.mov_imm(R3, ADJ_ROOM_NET);
-    a.mov_imm(R4, family.encap() | ADJ_ROOM_ENCAP_L4_UDP);
+    a.mov_imm(R4, if offload { 0 } else { marked });
     a.call(SKB_ADJUST_ROOM);
     a.jump_if_imm(Cond::Ne, R0, 0, failed);
     g.packet(l4 + 20, g.drop);

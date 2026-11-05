@@ -72,9 +72,9 @@ of encapsulated packets: on a Ryzen 9 5900X with a Realtek RTL8125, about 440 ns
 segment of 1383 bytes, more than the egress program's own 290 ns. virtio's cards,
 though they compute checksums wherever told, do not (Linux 6.12): on the client VM of
 the performance section, about 160 ns for a segment of 1280 bytes, and 4 to 6 % of
-what gets through on one vCPU. Unmarked, rustytun kept up with WireGuard alone there,
-but its segments would leave the VM with their checksum still to be computed, which a
-NAT of the hypervisor would break, as the limits below say.
+what gets through on one vCPU. Unmarked, with `--offload-checksum`, rustytun kept up
+with WireGuard alone there; its segments then leave the VM with their checksum still to
+be computed, which a NAT of the hypervisor would break, as the limits below say.
 
 Servers answer SYNs with cookies and keep nothing until the handshake completes. The
 cookie, the SYN-ACK's sequence number, is SipHash-2-4 of the addresses, the ports and
@@ -108,6 +108,7 @@ rustytun [--listen TCP:UDP]... [--remote HOST:PORT]... [options]
   --idle SECS        time without datagrams after which clients close, 180 by default
   --per-source N     connections a server keeps from an address or IPv6 /64, 8 by default
   --mark MARK        firewall mark of the segments rustytun sends itself, 0 by default
+  --offload-checksum leave segments' checksums to the card, which only some get right
 ```
 
 On a server whose WireGuard listens on UDP 51820, taking connections on TCP 1337:
@@ -133,6 +134,15 @@ port: several WireGuard interfaces can share a server.
 **MTU.** Segments are 12 bytes larger than datagrams. Over IPv4, WireGuard's MTU can be
 at most 1428 on a 1500-byte link, as with phantun; 1408 also fits IPv6. Datagrams too
 large for the interface once segments are dropped, and the daemon says so.
+
+**Checksum offload.** `--offload-checksum` leaves the segments' checksums to the card,
+as WireGuard does its datagrams': on a virtio VM of one vCPU, 4 to 6 % more gets
+through once that vCPU is full (see Checksums above). Only cards that sum from where
+told get them right, as virtio's do, and only if nothing rewrites the segments before
+the hypervisor computes them, such as its NAT: the peer would then drop every
+datagram, silently. It was checked only between Hetzner VMs. After turning it on,
+check that the link still carries traffic and that `nstat -az UdpInCsumErrors` on the
+peer does not grow.
 
 **Requirements.** Linux 6.6 or later, for tcx. Ethernet interfaces. `CAP_BPF`,
 `CAP_NET_ADMIN` and `CAP_NET_RAW`, and `CAP_NET_BIND_SERVICE` to listen below 1024.

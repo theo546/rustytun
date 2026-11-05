@@ -31,6 +31,11 @@ struct Rig {
 
 impl Rig {
     fn new() -> Option<Self> {
+        Self::with(false)
+    }
+
+    /// With `--offload-checksum`'s egress program if `offload`.
+    fn with(offload: bool) -> Option<Self> {
         let ports = match Map::<u32, u32>::array("rt_ports", 1 << 16) {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 eprintln!("not allowed to load programs here");
@@ -58,7 +63,7 @@ impl Rig {
             sources: sources.fd(),
             stats: stats.fd(),
         };
-        let egress = Program::load("rt_egress", &prog::egress(&maps, 1500))
+        let egress = Program::load("rt_egress", &prog::egress(&maps, 1500, offload))
             .unwrap_or_else(|e| panic!("{e}"));
         let ingress = Program::load("rt_ingress", &prog::ingress(&maps, 1500))
             .unwrap_or_else(|e| panic!("{e}"));
@@ -320,6 +325,14 @@ fn datagrams_become_segments_and_back() {
     let mut packet = udp(local, peer, &payload(1500 - 28));
     assert_eq!(rig.egress.run(&mut packet).unwrap(), DROP);
     assert_eq!(rig.stat(Stat::TooBig), 1);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "system calls")]
+fn segments_left_to_the_card_come_out_the_same() {
+    // Only whether the packet is marked encapsulated differs, which tests cannot see.
+    let Some(rig) = Rig::with(true) else { return };
+    round_trips(&rig, true);
 }
 
 #[test]

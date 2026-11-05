@@ -37,7 +37,8 @@ let
       (toString cfg.perSource)
       "--mark"
       (toString cfg.mark)
-    ];
+    ]
+    ++ lib.optional cfg.offloadChecksum "--offload-checksum";
   # Its maps and programs, attaching them, and the raw sockets that send what
   # userspace sends; low ports for those a server keeps.
   capabilities = [
@@ -151,6 +152,18 @@ in
       type = lib.types.ints.u32;
       default = 0;
       description = "Firewall mark of the segments rustytun sends itself, for hosts that route by it.";
+    };
+
+    offloadChecksum = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Leave the segments' checksums to the network card, as WireGuard does its
+        datagrams': 4 to 6 % more through a full vCPU of a virtio VM. Right only on
+        cards that sum from where told, as virtio's, and if nothing rewrites the
+        segments before they are summed, such as the hypervisor's NAT: otherwise the
+        peer drops every datagram, silently. See the README's "Checksum offload".
+      '';
     };
 
     openFirewall = lib.mkOption {
