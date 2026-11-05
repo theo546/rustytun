@@ -4,8 +4,8 @@ UDP over fake TCP connections, for links where UDP fares badly, as
 [phantun](https://github.com/dndx/phantun) does, but the packets never leave the
 kernel: eBPF programs rewrite datagrams into TCP segments as they leave the host, and
 segments back into datagrams as they arrive, before the network stack sees them.
-WireGuard over rustytun runs as fast as WireGuard alone, but for a few percent when
-its encryption fills the CPU.
+WireGuard over rustytun runs as fast as WireGuard alone, but for 5 to 10 % when the
+CPU that sends its packets is full.
 
 ```
 WireGuard ── UDP ──► [egress: UDP → TCP] ══ fake TCP ══ NAT ══► [ingress: TCP → UDP] ── UDP ──► WireGuard
@@ -53,9 +53,9 @@ and ingress hooks (tcx), and fills the maps they read:
 The programs find connections in a hash table, by the local UDP port and the remote
 address and port. A client's, once established, moves to an array, to the slot of its
 UDP port, where they find it without hashing the key, which they only check. That
-saves about a fifth of what they spend on a packet: 70 ns of a datagram's 300, 40 of
-a segment's 200, on the VMs of the performance section. A server's connections stay
-in the table, and so do a client's others from the same port.
+saves about a fifth of what they spend on a packet: 95 ns of a datagram's 435, 60 of
+a segment's 300, on the client VM of the performance section. A server's connections
+stay in the table, and so do a client's others from the same port.
 
 Checksums: WireGuard leaves its UDP checksum to the network card
 (`CHECKSUM_PARTIAL`), which sums from where the UDP header started, now 12 bytes
@@ -67,10 +67,14 @@ holds. Datagrams whose checksum was computed in full get their checksum field se
 packet is also marked encapsulated, with its transport header at the TCP header, as
 for a tunnel: drivers that compute checksums by themselves from that header (Realtek
 `r8169`, Intel `i40e`, `ice`, Mellanox `mlx5`, ...) then leave it to the kernel's
-generic path. Without offload, the kernel computes it in software: on a Ryzen 9 5900X
-with a Realtek RTL8125, about 440 ns for a segment of 1383 bytes, more than the egress
-program's own 290 ns. Cards that compute checksums wherever told
-(`tx-checksum-ip-generic` in `ethtool -k`), as virtio's do, spare it.
+generic path. That path computes it in software unless the card offloads the checksums
+of encapsulated packets: on a Ryzen 9 5900X with a Realtek RTL8125, about 440 ns for a
+segment of 1383 bytes, more than the egress program's own 290 ns. virtio's cards,
+though they compute checksums wherever told, do not (Linux 6.12): on the client VM of
+the performance section, about 160 ns for a segment of 1280 bytes, and 4 to 6 % of
+what gets through on one vCPU. Unmarked, rustytun kept up with WireGuard alone there,
+but its segments would leave the VM with their checksum still to be computed, which a
+NAT of the hypervisor would break, as the limits below say.
 
 Servers answer SYNs with cookies and keep nothing until the handshake completes. The
 cookie, the SYN-ACK's sequence number, is SipHash-2-4 of the addresses, the ports and
@@ -139,7 +143,9 @@ large for the interface once segments are dropped, and the daemon says so.
   Started inside a network namespace (a container) that the host masquerades, its
   segments would reach the host's NAT with their checksum still to be computed, in a
   way that NAT does not expect: run it on the host instead, which carries the
-  container's datagrams like any other.
+  container's datagrams like any other, or turn checksum offload off on the interface
+  it works on (`ethtool -K eth0 tx off`), so that the kernel computes the checksum
+  before the NAT, in software.
 - Datagrams sent with UDP segmentation offload (`UDP_SEGMENT`), IPv4 datagrams without
   a checksum, empty datagrams, fragments, IPv4 options and IPv6 extension headers are
   not carried. WireGuard sends none of these.
@@ -203,64 +209,78 @@ docker run -d --name rustytun --network host \
 
 ## Performance
 
-Between two Hetzner VMs with one shared vCPU each (EPYC Genoa, Debian 13, Linux
+Between two Hetzner VMs with four vCPUs each (EPYC Genoa, 8 GB, Debian 13, Linux
 6.12), 3 ms apart, with WireGuard (MTU 1408) alone, over phantun 0.8.1, over mimic
 0.7.0 (Debian's, with its kernel module), and over rustytun; both hosts with 8 MB UDP
-buffers, BBR and `fq_codel`. `iperf3` for 15 s through WireGuard, two rounds, Mbit/s:
+buffers, BBR and `fq_codel`. `iperf3` for 15 s through WireGuard, UDP sent as fast as
+it goes, three rounds, Mbit/s:
 
 | Link | TCP up | TCP down | UDP up, 1200 B | UDP down, 1200 B |
 |---|---|---|---|---|
-| WireGuard alone | 665-683 | 778-799 | 500-514 | 643 |
-| WireGuard over phantun | 367-372 | 312-325 | 269-270 | 231-236 |
-| WireGuard over mimic | 600-636 | 737-751 | 464-483 | 617-619 |
-| WireGuard over rustytun | 642-686 | 722-751 | 482-521 | 595-627 |
+| WireGuard alone | 1043-1097 | 1974-2070 | 1214-1325 | 1408-1488 |
+| WireGuard over phantun | 598-643 | 732-754 | 791-926 | 712-746 |
+| WireGuard over mimic | 953-1026 | 1448-1501 | 1172-1217 | 975-1091 |
+| WireGuard over rustytun | 1104-1135 | 1866-2041 | 1099-1210 | 1285-1353 |
 
-WireGuard's encryption fills the vCPU. rustytun keeps within the rounds' spread of
-WireGuard alone but for UDP down, where the server's vCPU is full and the 300 ns its
-programs spend on a packet show: about 5 % less. mimic keeps within about 10 %, phantun
-halves what gets through. TCP down varies most: three more rounds gave WireGuard alone
-707 to 794 Mbit/s, rustytun 760 to 795. At a fixed rate, the CPU each VM spends, kernel
-included, server then client:
+WireGuard encrypts on every vCPU, but sends a peer's packets one after the other from
+one, which also runs the egress program. rustytun keeps within the rounds' spread of
+WireGuard alone in TCP. UDP sent as fast as it goes fills that vCPU, and what rustytun
+adds there on a packet shows, the program's 280 to 350 ns and the checksum the kernel
+then computes (see Checksums above): about 9 % less gets through, WireGuard dropping
+what its queue for the peer cannot take, 4 to 11 % of UDP down against 1 to 3 % alone.
+mimic keeps within 8 % but down, where it gets a quarter less through; phantun a third
+to two thirds of it. TCP down varies most from one hour to the next: WireGuard alone
+gave 1620 to 1674 Mbit/s in a later run; in another, UDP up got as much through over
+rustytun as alone, 1248 to 1279 Mbit/s against 1253 to 1300, and 1189 to 1212 against
+1245 to 1313 with the client on one vCPU. On two VMs of one shared vCPU each, which
+WireGuard's encryption filled, rustytun kept within the rounds' spread of WireGuard
+alone but for UDP down, about 5 % less.
+
+At a fixed rate, the CPU each VM spends, kernel included, in % of its four vCPUs,
+server then client: rustytun's is WireGuard alone's within a point, phantun's up to
+four times as much.
 
 | Load | WireGuard alone | over phantun | over mimic | over rustytun |
 |---|---|---|---|---|
-| TCP up, 300 Mbit/s | 56-59 %, 18-19 % | 90-92 %, 47-52 % | 56-61 %, 26-27 % | 56-57 %, 21 % |
-| TCP down, 300 Mbit/s | 41-46 %, 34-36 % | 92-94 %, 64-67 % | 49-50 %, 36-37 % | 48-49 %, 35 % |
-| UDP up, 300 B × 20 000/s | 45-57 %, 46-54 % | 84-92 %, 72-76 % | 58-60 %, 20-51 % | 45-54 %, 56 % |
-| UDP down, 300 B × 20 000/s | 66-71 %, 32-34 % | 97-98 %, 46-47 % | 75 %, 31-34 % | 74-76 %, 32-33 % |
+| TCP up, 300 Mbit/s | 8-9 %, 11 % | 26-30 %, 43-45 % | 9 %, 14-15 % | 8-9 %, 11-12 % |
+| TCP down, 300 Mbit/s | 4-5 %, 17-18 % | 17-22 %, 48-53 % | 6-7 %, 20 % | 5 %, 17 % |
+| UDP up, 300 B × 20 000/s | 9-10 %, 25-26 % | 19-22 %, 37-38 % | 10 %, 26-27 % | 10 %, 24-26 % |
+| UDP down, 300 B × 20 000/s | 10 %, 22-24 % | 16 %, 41-48 % | 11-12 %, 23-25 % | 10-11 %, 22-23 % |
 
 mimic runs only during its own measurements: its XDP program, native on these virtio
 cards, turns their receive offloads off for the whole interface, which the other
 links would pay for.
 
-Recovery, a client pinging its server through WireGuard 5 times a second:
+Recovery, a client pinging its server through WireGuard 5 times a second, two rounds:
 
 | Event | Pings lost for |
 |---|---|
-| Server restarted | 1.8 s, until it was back |
-| Link cut both ways for 30 s | 30.4 s: silence noticed after 15 s, connected again within half a second of the link's return |
+| Server restarted | 1.2-2.1 s, until it was back |
+| Link cut both ways for 30 s | 30.8-31.8 s: silence noticed after 15 s, connected again within 2 s of the link's return, its SYNs a second apart |
 
 [`bench/`](bench) holds the scripts behind these numbers: `setup.sh` prepares the two
 VMs, `compare.sh` and `recovery.sh` measure, `teardown.sh` cleans up.
 
 Measured by hand on the same VMs: over IPv6, side by side with IPv4 through the same
-rustytun, throughput stayed within 4 % of IPv4's, TCP and UDP both ways, with
-packets of 1500 bytes once wrapped, no checksum error, and the same recovery from a
-restarted server and from a 20 s outage.
+rustytun, with packets of 1500 bytes once wrapped, throughput stayed within 14 % of
+IPv4's, TCP and UDP both ways, while WireGuard alone's differed by up to 22 % between
+the two; no checksum error, and the same recovery from a restarted server, 1.6 s, and
+from a 20 s outage, 21.3 s.
 With the client in a network namespace behind a NAT that tracks TCP windows and drops
 what it finds invalid (`nf_conntrack_tcp_be_liberal = 0`, `ct state invalid drop`),
-669 Mbit/s up, 737 down, and 30 s of UDP at 400 Mbit/s one way without loss, nothing
-found invalid. When that NAT lost its state, pings stopped for 15.5 s if it did not
-pick up connections midway (`nf_conntrack_tcp_loose = 0`): silence noticed, connected
-again in 3 ms; not at all if it did, as Linux does by default. The first ping through
-a fresh WireGuard handshake, over a connection opening for it, came back in 7 ms.
+checksum offload off on its interface as the limits above say, 1189 Mbit/s up, 1646
+down, and 30 s of UDP at 400 Mbit/s each way without loss, nothing found invalid. When
+that NAT lost its state, pings stopped for 15.3 s if it did not pick up connections
+midway (`nf_conntrack_tcp_loose = 0`): silence noticed, connected again in 6 ms; not
+at all if it did, as Linux does by default. The first ping through a fresh WireGuard
+handshake, over a connection opening for it, came back in 12 ms.
 
 Floods, on the server VM, from a network namespace through a veth pair, their sources
 forged in 10.200.0.0/16, the client VM's rustytun restarting meanwhile: offered
-200,000 SYNs a second, the VM's vCPU took in 168,000, the program answered them all,
-the daemon idle, and the client was back in 0.2 s; likewise for acknowledgments of
-nothing, 164,000 resets a second. The program spends about 600 ns on each, SipHash
-included. One address replaying the acknowledgments of 200 cookies, 150,000 a second,
+200,000 SYNs a second, the VM took them all in, the program answered them all, the
+daemon idle, and the client was back in 0.25 s; likewise for acknowledgments of
+nothing, 207,000 resets a second. The program spends about 335 ns on each, SipHash
+included. One address replaying the acknowledgments of 200 cookies, 300,000 a second,
 got its 8 connections and no more, the daemon idle and no event lost.
 
 ## Development
