@@ -71,27 +71,30 @@ fn parse() -> Result<Args, String> {
         if arg == "--help" || arg == "-h" {
             return Err(String::new());
         }
-        let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
-        let invalid = || format!("invalid {arg}: {value}");
+        // Read only by the options that take one: an unknown option is told as such.
+        let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
+        let invalid = |value: &str| format!("invalid {arg}: {value}");
         let secs = |value: &str| {
             value
                 .parse()
                 .ok()
                 .filter(|&secs| secs > 0)
                 .map(Duration::from_secs)
-                .ok_or_else(invalid)
+                .ok_or_else(|| invalid(value))
         };
         match arg.as_str() {
             "--listen" => {
-                let (tcp, udp) = value.split_once(':').ok_or_else(invalid)?;
+                let value = value()?;
+                let (tcp, udp) = value.split_once(':').ok_or_else(|| invalid(&value))?;
                 let ports = (tcp.parse(), udp.parse());
                 let (Ok(tcp), Ok(udp)) = ports else {
-                    return Err(invalid());
+                    return Err(invalid(&value));
                 };
                 config.listen.push((tcp, udp));
             }
-            "--remote" => config.remotes.extend(resolve(&value)?),
+            "--remote" => config.remotes.extend(resolve(&value()?)?),
             "--remote-file" => {
+                let value = value()?;
                 let text = std::fs::read_to_string(&value).map_err(|e| format!("{value}: {e}"))?;
                 for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
                     config
@@ -99,14 +102,19 @@ fn parse() -> Result<Args, String> {
                         .extend(resolve(line).map_err(|e| format!("{value}: {e}"))?);
                 }
             }
-            "--interface" => interfaces.push(value),
-            "--keepalive" => config.keepalive = secs(&value)?,
-            "--timeout" => config.timeout = secs(&value)?,
-            "--idle" => config.idle = secs(&value)?,
+            "--interface" => interfaces.push(value()?),
+            "--keepalive" => config.keepalive = secs(&value()?)?,
+            "--timeout" => config.timeout = secs(&value()?)?,
+            "--idle" => config.idle = secs(&value()?)?,
             "--per-source" => {
-                config.per_source = value.parse().ok().filter(|&n| n > 0).ok_or_else(invalid)?;
+                let value = value()?;
+                let per_source = value.parse().ok().filter(|&n| n > 0);
+                config.per_source = per_source.ok_or_else(|| invalid(&value))?;
             }
-            "--mark" => mark = value.parse().map_err(|_| invalid())?,
+            "--mark" => {
+                let value = value()?;
+                mark = value.parse().map_err(|_| invalid(&value))?;
+            }
             _ => return Err(format!("unknown option {arg}")),
         }
     }
