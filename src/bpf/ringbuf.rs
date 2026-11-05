@@ -48,7 +48,7 @@ impl Drop for Mapping {
 }
 
 pub struct RingBuf {
-    map: Map,
+    map: Map<(), ()>,
     /// The position read up to, which only userspace writes.
     consumer: Mapping,
     /// The position written up to, then the data, mapped twice in a row so that a

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use bpf::prog::{self, Client, Conn, Key, Stat};
 use bpf::ringbuf::RingBuf;
-use bpf::{Map, Program};
+use bpf::{Counters, Map, Program};
 use packet::Segment;
 use tunnel::{Config, Kernel, Tunnel};
 
@@ -137,10 +137,10 @@ fn resolve(remote: &str) -> Result<Vec<SocketAddr>, String> {
 
 /// The maps, and what else connections need from the system.
 struct System {
-    ports: Map,
-    conns: Map,
-    clients: Map,
-    remotes: Map,
+    ports: Map<u32, u32>,
+    conns: Map<Key, Conn>,
+    clients: Map<u32, Client>,
+    remotes: Map<Key, u8>,
     raw: net::Raw,
     reserved: HashMap<u16, OwnedFd>,
     mark: u32,
@@ -238,8 +238,7 @@ fn attach(name: &str, maps: &prog::Maps) -> io::Result<Attached> {
 
 /// Reads each anomaly's counter, and says what its growth means.
 struct Anomalies {
-    stats: Map,
-    cpus: usize,
+    stats: Counters,
     seen: Vec<u64>,
 }
 
@@ -274,7 +273,7 @@ impl Anomalies {
             ),
         ] {
             let index = stat as usize;
-            let Ok(count) = self.stats.counter(index as u32, self.cpus) else {
+            let Ok(count) = self.stats.counter(index as u32) else {
                 continue;
             };
             if count > self.seen[index] {
@@ -363,16 +362,16 @@ fn acknowledge(ticker: &OwnedFd) {
 
 #[allow(clippy::too_many_lines)]
 fn run(args: Args) -> io::Result<()> {
-    let ports = Map::array::<u32>("rt_ports", 1 << 16)?;
-    let conns = Map::hash::<Key, Conn>("rt_conns", CONNS)?;
-    let clients = Map::array::<Client>("rt_clients", prog::CLIENTS)?;
-    let remotes = Map::hash::<Key, u8>("rt_remotes", REMOTES)?;
+    let ports = Map::<u32, u32>::array("rt_ports", 1 << 16)?;
+    let conns = Map::<Key, Conn>::hash("rt_conns", CONNS)?;
+    let clients = Map::<u32, Client>::array("rt_clients", prog::CLIENTS)?;
+    let remotes = Map::<Key, u8>::hash("rt_remotes", REMOTES)?;
     let events = RingBuf::new("rt_events", EVENTS)?;
     let handshakes = RingBuf::new("rt_handshakes", HANDSHAKES)?;
-    let secret = Map::array::<[u64; 2]>("rt_secret", 1)?;
+    let secret = Map::<u32, [u64; 2]>::array("rt_secret", 1)?;
     secret.insert(&0u32, &cookie_key()?)?;
-    let sources = Map::lru::<[u8; 16], [u32; 2]>("rt_sources", CONNS)?;
-    let stats = Map::counters("rt_stats", prog::STATS)?;
+    let sources = Map::<[u8; 16], [u32; 2]>::lru("rt_sources", CONNS)?;
+    let stats = Counters::new("rt_stats", prog::STATS)?;
     let maps = prog::Maps {
         ports: ports.fd(),
         conns: conns.fd(),
@@ -431,7 +430,6 @@ fn run(args: Args) -> io::Result<()> {
 
     let mut anomalies = Anomalies {
         stats,
-        cpus: bpf::possible_cpus()?,
         seen: vec![0; prog::STATS as usize],
     };
     // SAFETY: no pointers.

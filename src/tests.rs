@@ -18,35 +18,35 @@ const REDIRECT: i32 = 7;
 const KEY: [u64; 2] = [0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908];
 
 struct Rig {
-    ports: Map,
-    conns: Map,
-    clients: Map,
-    remotes: Map,
+    ports: Map<u32, u32>,
+    conns: Map<Key, Conn>,
+    clients: Map<u32, Client>,
+    remotes: Map<Key, u8>,
     events: RingBuf,
     handshakes: RingBuf,
-    stats: Map,
+    stats: Counters,
     egress: Program,
     ingress: Program,
 }
 
 impl Rig {
     fn new() -> Option<Self> {
-        let ports = match Map::array::<u32>("rt_ports", 1 << 16) {
+        let ports = match Map::<u32, u32>::array("rt_ports", 1 << 16) {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 eprintln!("not allowed to load programs here");
                 return None;
             }
             ports => ports.unwrap(),
         };
-        let conns = Map::hash::<Key, Conn>("rt_conns", 16).unwrap();
-        let clients = Map::array::<Client>("rt_clients", prog::CLIENTS).unwrap();
-        let remotes = Map::hash::<Key, u8>("rt_remotes", 16).unwrap();
+        let conns = Map::<Key, Conn>::hash("rt_conns", 16).unwrap();
+        let clients = Map::<u32, Client>::array("rt_clients", prog::CLIENTS).unwrap();
+        let remotes = Map::<Key, u8>::hash("rt_remotes", 16).unwrap();
         let events = RingBuf::new("rt_events", 1 << 16).unwrap();
         let handshakes = RingBuf::new("rt_handshakes", 1 << 16).unwrap();
-        let secret = Map::array::<[u64; 2]>("rt_secret", 1).unwrap();
+        let secret = Map::<u32, [u64; 2]>::array("rt_secret", 1).unwrap();
         secret.insert(&0u32, &KEY).unwrap();
-        let sources = Map::lru::<[u8; 16], [u32; 2]>("rt_sources", 64).unwrap();
-        let stats = Map::counters("rt_stats", prog::STATS).unwrap();
+        let sources = Map::<[u8; 16], [u32; 2]>::lru("rt_sources", 64).unwrap();
+        let stats = Counters::new("rt_stats", prog::STATS).unwrap();
         let maps = prog::Maps {
             ports: ports.fd(),
             conns: conns.fd(),
@@ -109,9 +109,7 @@ impl Rig {
     }
 
     fn stat(&self, stat: Stat) -> u64 {
-        self.stats
-            .counter(stat as u32, bpf::possible_cpus().unwrap())
-            .unwrap()
+        self.stats.counter(stat as u32).unwrap()
     }
 }
 
@@ -259,10 +257,9 @@ fn round_trips(rig: &Rig, slotted: bool) {
             }
             .unwrap();
         };
-        let current = || -> Conn {
+        let current = || {
             if slotted {
-                let client = rig.clients.get::<_, Client>(&prog::slot(51820));
-                client.unwrap().unwrap().conn
+                rig.clients.get(&prog::slot(51820)).unwrap().unwrap().conn
             } else {
                 rig.conns.get(&key).unwrap().unwrap()
             }
@@ -428,7 +425,7 @@ fn only_data_acknowledging_what_was_sent_moves_the_numbers() {
         let mut packet = segment.clone();
         assert_eq!(rig.ingress.run(&mut packet).unwrap(), NEXT);
         assert_eq!(packet, expected, "the data arrives all the same");
-        let current: Conn = rig.conns.get(&key).unwrap().unwrap();
+        let current = rig.conns.get(&key).unwrap().unwrap();
         assert_eq!(current.rcv_nxt, rcv, "{snd} sent");
     }
 }

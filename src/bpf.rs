@@ -7,6 +7,7 @@ pub mod prog;
 pub mod ringbuf;
 
 use std::io;
+use std::marker::PhantomData;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 
@@ -66,7 +67,9 @@ struct MapElem {
     flags: u64,
 }
 
-pub struct Map(OwnedFd);
+/// A map from `K` to `V`, both plain bytes as the kernel copies them: integers, and
+/// arrays and `repr(C)` structs of them.
+pub struct Map<K, V>(OwnedFd, PhantomData<(K, V)>);
 
 /// Names of maps and programs, which the kernel cuts at 15 bytes.
 fn name(name: &str) -> [u8; 16] {
@@ -76,67 +79,35 @@ fn name(name: &str) -> [u8; 16] {
     bytes
 }
 
-impl Map {
-    pub fn hash<K, V>(name: &str, max_entries: u32) -> io::Result<Self> {
-        Self::new(
-            MAP_TYPE_HASH,
-            name,
-            size_of::<K>(),
-            size_of::<V>(),
-            max_entries,
-        )
+impl<K, V> Map<K, V> {
+    pub fn hash(name: &str, max_entries: u32) -> io::Result<Self> {
+        Self::new(MAP_TYPE_HASH, name, max_entries)
     }
 
     /// A hash whose least recently used entries make room for new ones.
-    pub fn lru<K, V>(name: &str, max_entries: u32) -> io::Result<Self> {
-        Self::new(
-            MAP_TYPE_LRU_HASH,
-            name,
-            size_of::<K>(),
-            size_of::<V>(),
-            max_entries,
-        )
+    pub fn lru(name: &str, max_entries: u32) -> io::Result<Self> {
+        Self::new(MAP_TYPE_LRU_HASH, name, max_entries)
     }
 
-    pub fn array<V>(name: &str, max_entries: u32) -> io::Result<Self> {
-        Self::new(MAP_TYPE_ARRAY, name, 4, size_of::<V>(), max_entries)
-    }
-
-    /// Counters of 64 bits, one set per CPU.
-    pub fn counters(name: &str, max_entries: u32) -> io::Result<Self> {
-        Self::new(MAP_TYPE_PERCPU_ARRAY, name, 4, 8, max_entries)
-    }
-
-    /// `size` bytes, a power of two and a multiple of the page size.
-    pub fn ringbuf(name: &str, size: u32) -> io::Result<Self> {
-        Self::new(MAP_TYPE_RINGBUF, name, 0, 0, size)
-    }
-
-    fn new(
-        map_type: u32,
-        name: &str,
-        key_size: usize,
-        value_size: usize,
-        max_entries: u32,
-    ) -> io::Result<Self> {
+    fn new(map_type: u32, name: &str, max_entries: u32) -> io::Result<Self> {
         let mut attr = MapCreate {
             map_type,
-            key_size: key_size as u32,
-            value_size: value_size as u32,
+            key_size: size_of::<K>() as u32,
+            value_size: size_of::<V>() as u32,
             max_entries,
             map_flags: 0,
             inner_map_fd: 0,
             numa_node: 0,
             map_name: self::name(name),
         };
-        create(MAP_CREATE, &mut attr).map(Self)
+        create(MAP_CREATE, &mut attr).map(|fd| Self(fd, PhantomData))
     }
 
     pub fn fd(&self) -> i32 {
         self.0.as_raw_fd()
     }
 
-    pub fn insert<K, V>(&self, key: &K, value: &V) -> io::Result<()> {
+    pub fn insert(&self, key: &K, value: &V) -> io::Result<()> {
         self.elem(
             MAP_UPDATE_ELEM,
             key,
@@ -144,12 +115,14 @@ impl Map {
         )
     }
 
-    pub fn remove<K>(&self, key: &K) -> io::Result<()> {
+    pub fn remove(&self, key: &K) -> io::Result<()> {
         self.elem(MAP_DELETE_ELEM, key, 0)
     }
 
-    /// `V` must be the map's value, plain bytes.
-    pub fn get<K, V: Default>(&self, key: &K) -> io::Result<Option<V>> {
+    pub fn get(&self, key: &K) -> io::Result<Option<V>>
+    where
+        V: Default,
+    {
         let mut value = V::default();
         match self.elem(
             MAP_LOOKUP_ELEM,
@@ -162,18 +135,7 @@ impl Map {
         }
     }
 
-    /// The sum over CPUs of the counter at `index`.
-    pub fn counter(&self, index: u32, cpus: usize) -> io::Result<u64> {
-        let mut values = vec![0u64; cpus];
-        self.elem(
-            MAP_LOOKUP_ELEM,
-            &index,
-            values.as_mut_ptr().expose_provenance(),
-        )?;
-        Ok(values.iter().sum())
-    }
-
-    fn elem<K>(&self, cmd: u32, key: &K, value: usize) -> io::Result<()> {
+    fn elem(&self, cmd: u32, key: &K, value: usize) -> io::Result<()> {
         let mut attr = MapElem {
             map_fd: self.0.as_raw_fd() as u32,
             pad: 0,
@@ -185,8 +147,46 @@ impl Map {
     }
 }
 
+impl<V> Map<u32, V> {
+    pub fn array(name: &str, max_entries: u32) -> io::Result<Self> {
+        Self::new(MAP_TYPE_ARRAY, name, max_entries)
+    }
+}
+
+impl Map<(), ()> {
+    /// `size` bytes, a power of two and a multiple of the page size.
+    pub fn ringbuf(name: &str, size: u32) -> io::Result<Self> {
+        Self::new(MAP_TYPE_RINGBUF, name, size)
+    }
+}
+
+/// Counters of 64 bits, one set per CPU, and how many CPUs that is.
+pub struct Counters(Map<u32, u64>, usize);
+
+impl Counters {
+    pub fn new(name: &str, max_entries: u32) -> io::Result<Self> {
+        let map = Map::new(MAP_TYPE_PERCPU_ARRAY, name, max_entries)?;
+        Ok(Self(map, possible_cpus()?))
+    }
+
+    pub fn fd(&self) -> i32 {
+        self.0.fd()
+    }
+
+    /// The sum over CPUs of the counter at `index`.
+    pub fn counter(&self, index: u32) -> io::Result<u64> {
+        let mut values = vec![0u64; self.1];
+        self.0.elem(
+            MAP_LOOKUP_ELEM,
+            &index,
+            values.as_mut_ptr().expose_provenance(),
+        )?;
+        Ok(values.iter().sum())
+    }
+}
+
 /// The CPUs per-CPU maps hold values for: all those the system could ever have.
-pub fn possible_cpus() -> io::Result<usize> {
+fn possible_cpus() -> io::Result<usize> {
     let list = std::fs::read_to_string("/sys/devices/system/cpu/possible")?;
     let highest = list.trim().rsplit([',', '-']).next().unwrap_or("0");
     highest
