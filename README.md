@@ -70,11 +70,12 @@ for a tunnel: drivers that compute checksums by themselves from that header (Rea
 generic path. That path computes it in software unless the card offloads the checksums
 of encapsulated packets: on a Ryzen 9 5900X with a Realtek RTL8125, about 440 ns for a
 segment of 1383 bytes, more than the egress program's own 290 ns. virtio's cards,
-though they compute checksums wherever told, do not (Linux 6.12): on the client VM of
-the performance section, about 160 ns for a segment of 1280 bytes, and 4 to 6 % of
-what gets through on one vCPU. Unmarked, with `--offload-checksum`, rustytun kept up
+though told where to sum from and where to store, do not (Linux 6.12): on the client
+VM of the performance section, about 160 ns for a segment of 1280 bytes, and 4 to 6 %
+of what gets through on one vCPU. Unmarked, with `--offload-checksum`, rustytun kept up
 with WireGuard alone there; its segments then leave the VM with their checksum still to
-be computed, which a NAT of the hypervisor would break, as the limits below say.
+be computed, which a NAT of the hypervisor would break, or a host storing it elsewhere,
+as the limits below say.
 
 Servers answer SYNs with cookies and keep nothing until the handshake completes. The
 cookie, the SYN-ACK's sequence number, is SipHash-2-4 of the addresses, the ports and
@@ -138,11 +139,13 @@ large for the interface once segments are dropped, and the daemon says so.
 **Checksum offload.** `--offload-checksum` leaves the segments' checksums to the card,
 as WireGuard does its datagrams': on a virtio VM of one vCPU, 4 to 6 % more gets
 through once that vCPU is full (see Checksums above). Only cards that sum from where
-told get them right, as virtio's do, and only if nothing rewrites the segments before
-the hypervisor computes them, such as its NAT: the peer would then drop every
-datagram, silently. It was checked only between Hetzner VMs. After turning it on,
-check that the link still carries traffic and that `nstat -az UdpInCsumErrors` on the
-peer does not grow.
+told and store where told get them right, and only if nothing rewrites the segments
+before the hypervisor computes them, such as its NAT: the peer would then drop every
+datagram, silently. Between Hetzner's x86 VMs it worked; between its arm64 ones
+(Neoverse-N1, Helsinki), the host stored the sum 16 bytes past where it starts, where
+a TCP header's would be, in WireGuard's counter, and nothing got through. After
+turning it on, check that the link still carries traffic and that
+`nstat -az UdpInCsumErrors` on the peer does not grow.
 
 **Requirements.** Linux 6.6 or later, for tcx. Ethernet interfaces. `CAP_BPF`,
 `CAP_NET_ADMIN` and `CAP_NET_RAW`, and `CAP_NET_BIND_SERVICE` to listen below 1024.
@@ -260,6 +263,31 @@ four times as much.
 mimic runs only during its own measurements: its XDP program, native on these virtio
 cards, turns their receive offloads off for the whole interface, which the other
 links would pay for.
+
+Between two Hetzner arm64 VMs with two vCPUs each (Neoverse-N1, 4 GB, Debian 13, Linux
+6.12), 1 ms apart, the same way, but with every link's WireGuard peer sending from the
+same vCPU. WireGuard sends a peer's packets from the CPU of the peer's rank among the
+host's peers, modulo the CPUs online, and on these VMs that vCPU alone changed what
+UDP sent as fast as it goes got through by 15 to 20 %, whatever the link: `setup.sh`
+now gives the links the same one. The numbers above were measured with each link
+sending from its own vCPU: the 9 % less they show over rustytun is to be measured
+again. Mbit/s:
+
+| Link | TCP up | TCP down | UDP up, 1200 B | UDP down, 1200 B |
+|---|---|---|---|---|
+| WireGuard alone | 1487-1513 | 1496-1528 | 1635-1660 | 1682-1691 |
+| WireGuard over phantun | 525-567 | 555-591 | 537-580 | 484-493 |
+| WireGuard over mimic | 1507-1571 | 1431-1455 | 1675-1697 | 1604-1687 |
+| WireGuard over rustytun | 1487-1549 | 1484-1566 | 1582-1631 | 1635-1684 |
+
+rustytun keeps within the rounds' spread of WireGuard alone in TCP, and gets 1 to 3 %
+less through in UDP. Its programs cost less than on x86, 164 ns a datagram and 139 ns
+a segment, and the checksum the kernel computes for its segments next to nothing:
+WireGuard alone, its checksums computed the same way (`ethtool -K eth0 tx off`), spent
+as many cycles a packet, within 0.5 %. At a fixed rate, rustytun's CPU is WireGuard
+alone's within a point, and phantun's two to three times as much: TCP up at
+300 Mbit/s, server then client, in % of the two vCPUs, 28 % and 18-19 % alone, 28 %
+and 19 % over rustytun, 67-68 % and 53-54 % over phantun.
 
 Recovery, a client pinging its server through WireGuard 5 times a second, two rounds:
 
