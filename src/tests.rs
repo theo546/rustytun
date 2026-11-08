@@ -707,11 +707,12 @@ fn acknowledged_cookies_complete_handshakes() {
     let Some(rig) = Rig::listening() else { return };
     for (local, peer) in ends() {
         let period = period();
-        // Of this period or the one before, not older, nor of the next.
+        // Of this period or the one before, not older, nor of the next; in the first
+        // two after boot, the older ones wrap as the program's 32 bits do.
         for (port, at, valid) in [
             (1, period, true),
-            (2, period - 1, true),
-            (3, period - 2, false),
+            (2, period.wrapping_sub(1), true),
+            (3, period.wrapping_sub(2), false),
             (4, period + 1, false),
         ] {
             let src = SocketAddr::new(peer.ip(), port);
