@@ -601,7 +601,9 @@ impl<'a> Gen<'a> {
         a.jump_if_imm(Cond::Le, R8, max, bounded);
         a.mov_imm(R8, max);
         a.bind(bounded);
-        a.jump_if_imm(Cond::Eq, R8, 0, drop);
+        // At most zero rather than zero: from the latter, Linux 6.6's verifier would
+        // not learn that the helper below gets one byte at least.
+        a.jump_if_imm(Cond::Sle, R8, 0, drop);
         if whole {
             // Too large for the stack: written in place in the ring buffer.
             a.load_map(R1, self.maps.events);
