@@ -281,7 +281,7 @@ VMs, `compare.sh` and `recovery.sh` measure, `teardown.sh` cleans up.
 ## Development
 
 ```sh
-nix develop          # or any Rust >= 1.88
+nix develop          # or any Rust >= 1.99
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
