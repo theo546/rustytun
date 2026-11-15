@@ -4,6 +4,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use super::*;
+use bpf::asm::{Asm, Insn, R1, R2, R6};
 use bpf::prog::{
     COOKIE_SHIFT, ESTABLISHED, EVENT_FLOW, EVENT_HANDSHAKE, EVENT_SEGMENT, LISTEN, MAX_HANDSHAKES,
     MAX_PUNTS, MAX_SEGMENTS, REMOTE, SECOND_SHIFT, SERVER, SLOT, SLOT_TCP, SYN_SENT, WINDOW,
@@ -27,6 +28,8 @@ struct Rig {
     stats: Counters,
     egress: Program,
     ingress: Program,
+    /// `ingress` on packets taken as verified, as the card or GRO leave them.
+    verified: Program,
 }
 
 impl Rig {
@@ -67,6 +70,8 @@ impl Rig {
             .unwrap_or_else(|e| panic!("{e}"));
         let ingress = Program::load("rt_ingress", &prog::ingress(&maps, 1500))
             .unwrap_or_else(|e| panic!("{e}"));
+        let verified = Program::load("rt_verified", &as_verified(prog::ingress(&maps, 1500)))
+            .unwrap_or_else(|e| panic!("{e}"));
         Some(Self {
             ports,
             conns,
@@ -77,6 +82,7 @@ impl Rig {
             stats,
             egress,
             ingress,
+            verified,
         })
     }
 
@@ -116,6 +122,19 @@ impl Rig {
     fn stat(&self, stat: Stat) -> u64 {
         self.stats.counter(stat as u32).unwrap()
     }
+}
+
+/// `program`, after a call of `bpf_csum_level` (135) with `BPF_CSUM_LEVEL_INC` (1),
+/// which has the packet taken as verified.
+fn as_verified(program: Vec<Insn>) -> Vec<Insn> {
+    let mut a = Asm::default();
+    a.mov(R6, R1);
+    a.mov_imm(R2, 1);
+    a.call(135);
+    a.mov(R1, R6);
+    let mut insns = a.finish();
+    insns.extend(program);
+    insns
 }
 
 fn sum(mut acc: u64, bytes: &[u8]) -> u64 {
@@ -275,7 +294,7 @@ fn round_trips(rig: &Rig, slotted: bool) {
             let datagram = udp(local, peer, &data);
             let mut packet = datagram.clone();
             assert_eq!(rig.egress.run(&mut packet).unwrap(), NEXT);
-            assert_eq!(packet.len(), datagram.len() + 12);
+            assert_eq!(packet.len(), datagram.len() + 14);
             let (header, src, dst) = ip(&packet);
             assert_eq!((src, dst), (local.ip(), peer.ip()));
             assert_eq!(packet[14 + if header == 20 { 9 } else { 6 }], 6);
@@ -284,13 +303,14 @@ fn round_trips(rig: &Rig, slotted: bool) {
             assert_eq!(u32::from_be_bytes(tcp[4..8].try_into().unwrap()), snd);
             assert_eq!(u32::from_be_bytes(tcp[8..12].try_into().unwrap()), ack);
             assert_eq!(&tcp[12..16], &[0x50, 0x18, 0xff, 0xff]);
-            assert_eq!(&tcp[20..], &data[..]);
+            assert_eq!(&tcp[18..20], &[0, 0], "urgent pointer");
+            assert_eq!(&tcp[22..], &data[..]);
             assert_eq!(
                 l4_sum(src, dst, 6, tcp),
                 0xffff,
                 "TCP checksum, {len} bytes"
             );
-            let end = snd.wrapping_add(len as u32);
+            let end = snd.wrapping_add(2 + len as u32);
             assert_eq!(current().snd_nxt, end);
 
             // The segment, come back, is the datagram again, and acknowledged.
@@ -304,9 +324,15 @@ fn round_trips(rig: &Rig, slotted: bool) {
             assert_eq!(current().rcv_nxt, end);
             // Once acknowledged, the same segment acknowledges nothing more.
             set(conn(ack, end.wrapping_add(5000)));
-            let mut packet = replay;
+            let mut packet = replay.clone();
             assert_eq!(rig.ingress.run(&mut packet).unwrap(), NEXT);
             assert_eq!(current().rcv_nxt, end.wrapping_add(5000));
+            // Verified, it is the datagram with the 2 bytes ahead of it as checksum.
+            let at = 14 + header;
+            expected[at + 6..at + 8].copy_from_slice(&replay[at + 20..at + 22]);
+            let mut packet = replay;
+            assert_eq!(rig.verified.run(&mut packet).unwrap(), NEXT);
+            assert_eq!(packet, expected, "{len} bytes, verified");
             snd = end;
         }
     }
@@ -420,7 +446,8 @@ fn only_data_acknowledging_what_was_sent_moves_the_numbers() {
         rcv_nxt: rcv,
         ..Conn::default()
     };
-    // 100 bytes from 1000, acknowledging 5000, come back to this same end.
+    // A datagram of 100 bytes, 102 of data from 1000, acknowledging 5000, comes back to
+    // this same end.
     rig.conns.insert(&key, &conn(1000, 5000)).unwrap();
     let datagram = udp(local, peer, &payload(100));
     let mut segment = datagram.clone();
@@ -429,8 +456,8 @@ fn only_data_acknowledging_what_was_sent_moves_the_numbers() {
     let mut expected = datagram;
     mirror(&mut expected);
     for (snd, rcv) in [
-        (5000, 1100),
-        (5000 + WINDOW, 1100),
+        (5000, 1102),
+        (5000 + WINDOW, 1102),
         (5001 + WINDOW, 1000),
         (4999, 1000),
     ] {
@@ -889,8 +916,8 @@ fn a_connection_sends_userspace_so_many_segments_a_second() {
     // Its data still arrive.
     let data = Segment {
         seq: 5000,
-        len: 8,
+        len: 10,
         ..probe
     };
-    assert_eq!(rig.ingress(&tcp(&data, &[], b"datagram")).0, NEXT);
+    assert_eq!(rig.ingress(&tcp(&data, &[], b"\0\0datagram")).0, NEXT);
 }

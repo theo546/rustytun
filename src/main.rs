@@ -267,7 +267,7 @@ impl Anomalies {
             ),
             (
                 Stat::TooBig,
-                "datagrams dropped, too large for the interface's MTU once 12 bytes larger: lower the tunnel's MTU",
+                "datagrams dropped, too large for the interface's MTU once 14 bytes larger: lower the tunnel's MTU",
             ),
             (
                 Stat::Unsupported,

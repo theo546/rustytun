@@ -31,14 +31,18 @@ WireGuard ── UDP ──► [egress: UDP → TCP] ══ fake TCP ══ NAT 
 The daemon loads two programs at the interfaces' traffic control hooks (tcx) and fills
 the maps they read:
 
-- **Egress** turns a UDP datagram of an established connection into a TCP segment: 12
+- **Egress** turns a UDP datagram of an established connection into a TCP segment: 14
   bytes of room after the IP header, and the 8-byte UDP header becomes a 20-byte TCP
   header, ACK and PSH, with the connection's next sequence number and the last one
-  received. The payload never moves. PSH keeps receive offloads from merging segments,
-  which could not be split back into datagrams.
-- **Ingress** turns a data segment back into a datagram and advances the connection's
-  acknowledgment number. The UDP checksum follows from the TCP one without reading the
-  payload: a segment damaged on the way becomes a datagram the kernel drops.
+  received, then 2 bytes of data ahead of the datagram (see Checksums). The payload
+  never moves. PSH keeps receive offloads from merging segments, which could not be
+  split back into datagrams.
+- **Ingress** turns a data segment back into a datagram, whose checksum goes where
+  those 2 bytes were, and advances the connection's acknowledgment number. The UDP
+  checksum follows from the TCP one without reading the payload: a segment damaged on
+  the way becomes a datagram the kernel drops. A segment the card or GRO verified
+  becomes a datagram taken as verified, with those 2 bytes left as its checksum (see
+  Limits).
 - **Segments of no connection** to a listening port are answered by ingress, as by a
   Linux TCP using SYN cookies: a SYN-ACK, or a reset. An acknowledged cookie goes to the
   daemon, which opens the connection.
@@ -47,15 +51,18 @@ the maps they read:
   connections it does not know. The daemon sends its own segments through raw sockets.
 
 **Checksums.** WireGuard leaves its UDP checksum to the card (`CHECKSUM_PARTIAL`), which
-stores it 6 bytes after where the UDP header started: in the TCP header, the urgent
-pointer, unused without URG. Seeded with the sum of the pseudo-header and of the TCP
-header's first 12 bytes, that field makes the segment's checksum right. Segments are
-also marked encapsulated, as a tunnel's packets, so that drivers that find the
-checksum's place by themselves (Realtek `r8169`, Intel `i40e`, `ice`, Mellanox `mlx5`,
-...) do not misplace it. Cards that do not offload the checksums of encapsulated
-packets, virtio's among them, then leave them to the kernel, in software: about 440 ns a
-segment on a Ryzen 9 5900X with an RTL8125, 160 ns on the x86 VMs below, 4 to 6 % of
-their throughput on one vCPU. `--offload-checksum` drops the mark (see Usage).
+stores it 6 bytes after where the UDP header started: in the 2 bytes of data ahead of
+the datagram. Seeded with the sum of the pseudo-header and of the TCP header's first 14
+bytes, they make the segment's checksum right. Without them, the sum would land in the
+urgent pointer, nonzero though URG is not set, which some hosts' DDoS filters drop: no
+seed could make it zero, as the kernel, when it sums in software, stores 0xffff for
+zero. Segments are also marked encapsulated, as a tunnel's packets, so that drivers
+that find the checksum's place by themselves (Realtek `r8169`, Intel `i40e`, `ice`,
+Mellanox `mlx5`, ...) do not misplace it. Cards that do not offload the checksums of
+encapsulated packets, virtio's among them, then leave them to the kernel, in software:
+about 440 ns a segment on a Ryzen 9 5900X with an RTL8125, 160 ns on the x86 VMs below,
+4 to 6 % of their throughput on one vCPU. `--offload-checksum` drops the mark (see
+Usage).
 
 **SYN floods.** Servers answer SYNs with cookies, SipHash-2-4 of the addresses, the
 ports and a period of about 69 s under a key drawn at start, and keep nothing until the
@@ -110,9 +117,9 @@ wg set wg0 peer <server key> endpoint 203.0.113.7:1337 persistent-keepalive 25
 Each local UDP port sending to a remote gets its own connection: several WireGuard
 interfaces can share a server.
 
-**MTU.** Segments are 12 bytes larger than datagrams: on a 1500-byte link, WireGuard's
-MTU can be at most 1428 over IPv4, as with phantun, and 1408 over IPv6. Datagrams too
-large once wrapped are dropped, and the daemon says so.
+**MTU.** Segments are 14 bytes larger than datagrams: on a 1500-byte link, WireGuard's
+MTU can be at most 1426 over IPv4 and 1406 over IPv6. Datagrams too large once wrapped
+are dropped, and the daemon says so.
 
 **Checksum offload.** `--offload-checksum` leaves the segments' checksums to the card
 without the encapsulation mark, as WireGuard does its datagrams': 4 to 6 % more
@@ -133,6 +140,9 @@ turning it on, check that the link still carries traffic and that
   container the host masquerades, that NAT would break the segments' checksums. Run it
   on the host instead, or turn checksum offload off on its interface
   (`ethtool -K eth0 tx off`).
+- Datagrams are for the host and its containers. Forwarded to another machine, as by a
+  router to a WireGuard behind it, those of segments the card or GRO verified, nearly
+  all, carry a checksum that machine refuses.
 - Not carried: datagrams sent with UDP segmentation offload (`UDP_SEGMENT`), IPv4
   datagrams without a checksum, empty datagrams, fragments, IPv4 options and IPv6
   extension headers. WireGuard sends none of these.
@@ -231,7 +241,13 @@ The three rounds of WireGuard alone, and of rustytun, differ by up to 10 % on x8
   its own vCPU, and on the arm64 VMs, that vCPU alone changed UDP's throughput by 15 to
   20 %, whatever the link. `bench/setup.sh` now makes every link send from the same one.
 - On a datagram, the egress program spends 280 to 350 ns on the x86 VMs, 164 ns on the
-  arm64 ones.
+  arm64 ones. These tables predate the 2 bytes ahead of the datagram (see Checksums):
+  between two VMs of 4 vCPUs on one Ryzen 9 5900X (KVM, virtio, Debian 13), they
+  changed neither egress nor the CPU spent at fixed rates, took 9 to 46 ns off ingress,
+  then 125 to 220 ns a segment over IPv4 and IPv6, and the four tests at full speed got
+  1 to 4 % more through, within the rounds' spread. On segments left unverified, by
+  cards that hand over complete sums (`CHECKSUM_COMPLETE`) or with GRO off, ingress
+  instead took 27 to 115 ns more: it fetches those 2 bytes from the packet's pages.
 - mimic runs only during its own rounds: its XDP program turns the interface's receive
   offloads off, which the other links would pay for.
 
@@ -290,19 +306,21 @@ cargo test
 The tests that load the programs need `CAP_BPF` and `CAP_NET_ADMIN`; without them, they
 say so and pass. They run the programs on packets made up for them
 (`BPF_PROG_TEST_RUN`): datagrams of every length, IPv4 and IPv6, become segments with
-valid checksums and come back unchanged; SYN-ACKs and resets are, byte for byte, those
-userspace builds, and cookies the standard library's SipHash. The verifier is stricter
-without `CAP_PERFMON`, as the service runs: test so too, with
+valid checksums and no urgent pointer, and come back unchanged, or, taken as verified,
+with the checksum ingress leaves them; SYN-ACKs and resets are, byte for byte, those
+userspace builds, and cookies the standard library's SipHash.
+The verifier is stricter without `CAP_PERFMON`, as the service runs: test so too, with
 `capsh --drop=cap_sys_admin,cap_perfmon -- -c 'cargo test'`.
 
-`nix flake check` also boots a server and a client behind a strict NAT router, runs
+`nix flake check` also boots a server and a client behind a strict NAT router, which
+drops segments with an urgent pointer but no URG as some hosts' DDoS filters do, runs
 WireGuard between them over rustytun, and checks that the first handshake gets through
 at once, that Linux's TCP takes the server's SYN-ACKs, that bulk traffic never looks
 invalid to the router, and that the client connects again after the server restarts
 and after the router loses its state.
 
 The programs are written out in [`src/bpf/prog.rs`](src/bpf/prog.rs) through a small
-assembler, without a compiler toolchain or loader library: 707 instructions out, 2329
+assembler, without a compiler toolchain or loader library: 715 instructions out, 2405
 in, SipHash among them.
 
 ## License

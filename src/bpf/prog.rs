@@ -6,9 +6,10 @@
 //! to userspace and dropped, so that the kernel's TCP never answers for a connection
 //! it knows nothing about.
 //!
-//! The segments carry 12 bytes more than the datagrams: the TCP header is 20 bytes,
-//! UDP's 8. Both directions insert or remove them right after the IP header, which
-//! moves headers only, never the payload.
+//! The segments carry 14 bytes more than the datagrams: the TCP header is 20 bytes,
+//! UDP's 8, and the datagram comes 2 bytes into the segment's data, see `tcp_header`.
+//! Both directions insert or remove them right after the IP header, which moves
+//! headers only, never the payload.
 
 use super::asm::{Asm, Cond, FP, Insn, Label, R0, R1, R2, R3, R4, R5, R6, R7, R8, R9, Reg, Size};
 
@@ -192,6 +193,7 @@ const SKB_ADJUST_ROOM: i32 = 50;
 const RINGBUF_OUTPUT: i32 = 130;
 const RINGBUF_RESERVE: i32 = 131;
 const RINGBUF_SUBMIT: i32 = 132;
+const CSUM_LEVEL: i32 = 135;
 
 const ADJ_ROOM_NET: i32 = 0;
 const ADJ_ROOM_ENCAP_L3_IPV4: i32 = 1 << 1;
@@ -199,6 +201,9 @@ const ADJ_ROOM_ENCAP_L3_IPV6: i32 = 1 << 2;
 const ADJ_ROOM_ENCAP_L4_UDP: i32 = 1 << 4;
 const ADJ_ROOM_NO_CSUM_RESET: i32 = 1 << 5;
 const RECOMPUTE_CSUM: i32 = 1;
+/// Has `bpf_csum_level` return how many checksums past the first the card or GRO
+/// verified, or an error if none.
+const CSUM_LEVEL_QUERY: i32 = 0;
 
 /// tcx verdicts: on to the next program, if any, then the kernel; or dropped.
 const NEXT: i32 = -1;
@@ -206,8 +211,11 @@ const DROP: i32 = 2;
 
 /// Ethernet, without VLAN tags: what the programs see on the interfaces they accept.
 const ETH: i16 = 14;
-/// TCP header minus UDP header.
-const GROWTH: i32 = 12;
+/// Bytes of a segment's data ahead of its datagram, where the card stores the checksum
+/// of the segments it sums: see `tcp_header`.
+pub const PREFIX: usize = 2;
+/// TCP header minus UDP header, and `PREFIX`.
+const GROWTH: i32 = 12 + PREFIX as i32;
 
 // TCP flags.
 const TCP_FIN: i32 = 0x01;
@@ -759,6 +767,7 @@ fn egress_family(g: &mut Gen, family: Family, mtu: i32, offload: bool) {
 
     // The connection's numbers, and the ports of the segment.
     a.load(Size::U32, R1, FP, PLEN);
+    a.add_imm(R1, PREFIX as i32);
     a.fetch_add32(R7, SND_NXT, R1);
     a.store(Size::U32, FP, SEQ, R1);
     a.load(Size::U32, R1, R7, RCV_NXT);
@@ -780,17 +789,17 @@ fn egress_family(g: &mut Gen, family: Family, mtu: i32, offload: bool) {
     a.mov_imm(R4, if offload { 0 } else { marked });
     a.call(SKB_ADJUST_ROOM);
     a.jump_if_imm(Cond::Ne, R0, 0, failed);
-    g.packet(l4 + 20, g.drop);
+    g.packet(l4 + 20 + PREFIX as i16, g.drop);
     let a = &mut g.asm;
     a.store_imm(Size::U8, R2, ETH + family.protocol(), 6);
     a.load(Size::U32, R1, FP, PLEN);
     if family == Family::V4 {
-        a.add_imm(R1, 40);
+        a.add_imm(R1, 40 + PREFIX as i32);
         a.be(R1, 16);
         a.store(Size::U16, R2, ETH + 2, R1);
         g.ipv4_checksum();
     } else {
-        a.add_imm(R1, 20);
+        a.add_imm(R1, 20 + PREFIX as i32);
         a.be(R1, 16);
         a.store(Size::U16, R2, ETH + 4, R1);
     }
@@ -832,14 +841,17 @@ fn egress_family(g: &mut Gen, family: Family, mtu: i32, offload: bool) {
 ///
 /// The packet keeps the checksum state of the datagram. When its checksum was
 /// left to the network card (`CHECKSUM_PARTIAL`), as WireGuard's always are, the
-/// card or the kernel will sum from where the UDP header was, 12 bytes into the TCP
-/// header, to the end, and store the result 6 bytes further: in the urgent pointer,
-/// unused without the URG flag. Seeding that field with the sum of the pseudo-header
-/// and of the 12 bytes before makes the segment's checksum come out right, whatever
-/// the checksum field holds. When the datagram's checksum was computed in full, the
-/// card touches nothing, and `bpf_l4_csum_replace` sets the checksum field from the
-/// payload's sum, known from the UDP checksum. For packets in the first state, that
-/// helper does nothing: one call covers both without telling them apart.
+/// card or the kernel will sum from where the UDP header was, 14 bytes into the TCP
+/// header, to the end, and store the result 6 bytes further: in the `PREFIX` bytes of
+/// data ahead of the datagram, where ingress puts the datagram's checksum. Seeding
+/// them with the sum of the pseudo-header and of the 14 bytes before makes the
+/// segment's checksum come out right, whatever the checksum field holds. Without them,
+/// the result would land in the urgent pointer, which some hosts' DDoS filters want
+/// zero without the URG flag, and which no seed could keep zero: the kernel, summing
+/// in software, stores 0xffff in its place. When the datagram's checksum was computed
+/// in full, the card touches nothing, and `bpf_l4_csum_replace` sets the checksum
+/// field from the payload's sum, known from the UDP checksum. For packets in the first
+/// state, that helper does nothing: one call covers both without telling them apart.
 ///
 /// For cards that compute TCP checksums by themselves, the checksum field starts as
 /// the pseudo-header's sum, which they expect, and they find the transport header at
@@ -861,18 +873,22 @@ fn tcp_header(g: &mut Gen, family: Family) {
     // Data offset 5, ACK and PSH: PSH keeps receive offloads from merging segments.
     a.store_imm(Size::U16, R2, l4 + 12, wire16([0x50, 0x18]));
     a.store_imm(Size::U16, R2, l4 + 14, 0xffff);
+    a.store_imm(Size::U16, R2, l4 + 18, 0);
 
-    // R8 = pseudo-header, R9 = ports, sequence and acknowledgment numbers.
+    // R8 = pseudo-header, R9 = ports, sequence and acknowledgment numbers, data offset
+    // and flags.
     a.mov_imm(R8, wire16([0, 6]));
     a.load(Size::U32, R1, FP, PLEN);
-    a.add_imm(R1, 20);
+    a.add_imm(R1, 20 + PREFIX as i32);
     a.be(R1, 16);
     a.add(R8, R1);
     g.sum_addresses(family, R8);
     g.asm.mov_imm(R9, 0);
     g.sum_words(R9, l4, 3);
-    // R3 = checksum field, R4 = urgent pointer.
+    // R3 = checksum field, R4 = the data's first bytes.
     let a = &mut g.asm;
+    a.load(Size::U16, R1, R2, l4 + 12);
+    a.add(R9, R1);
     a.mov(R3, R8);
     g.fold(R3, R5);
     let a = &mut g.asm;
@@ -881,13 +897,13 @@ fn tcp_header(g: &mut Gen, family: Family) {
     a.add(R4, R9);
     g.fold(R4, R5);
     let a = &mut g.asm;
-    a.store(Size::U16, R2, l4 + 18, R4);
+    a.store(Size::U16, R2, l4 + 20, R4);
     // Without offload, the checksum field must become ~(pseudo-header + header +
-    // payload); bpf_l4_csum_replace sets it to ~(diff - field).
+    // data); bpf_l4_csum_replace sets it to ~(diff - field).
     a.add(R3, R8);
     a.add(R3, R9);
     a.add(R3, R4);
-    a.load(Size::U32, R1, R2, l4 + 12);
+    a.load(Size::U16, R1, R2, l4 + 14);
     a.add(R3, R1);
     a.load(Size::U64, R1, FP, SUM);
     a.add(R3, R1);
@@ -968,8 +984,7 @@ fn ingress_family(g: &mut Gen, family: Family, mtu: u32) {
         a.be(R9, 16);
         a.sub_imm(R9, 20);
     }
-    a.jump_if_imm(Cond::Sle, R9, 0, limited);
-    a.store(Size::U32, FP, PLEN, R9);
+    a.jump_if_imm(Cond::Sle, R9, PREFIX as i32, limited);
     a.load(Size::U32, R1, R6, SKB_GSO_SEGS);
     a.jump_if_imm(Cond::Gt, R1, 1, merged);
 
@@ -990,33 +1005,86 @@ fn ingress_family(g: &mut Gen, family: Family, mtu: u32) {
     a.store(Size::U32, R7, RCV_NXT, R1);
     a.bind(acked);
 
-    // The payload's sum: -(pseudo-header + TCP header), then the UDP checksum.
+    // The datagram's length, and its UDP header but the checksum.
+    a.sub_imm(R9, PREFIX as i32);
+    a.store(Size::U32, FP, PLEN, R9);
+    a.mov(R1, R9);
+    a.add_imm(R1, 8);
+    a.be(R1, 16);
+    a.store(Size::U16, FP, HDR + 4, R1);
+    a.load(Size::U16, R1, R2, l4);
+    a.store(Size::U16, FP, HDR, R1);
+    a.load(Size::U16, R1, FP, KEY);
+    a.store(Size::U16, FP, HDR + 2, R1);
+
+    // Without the first 14 bytes of the TCP header, its last 6 and `PREFIX` are where
+    // the UDP header goes. Kept as verified, the checksum state now stands for the
+    // datagram.
+    let shrink = |a: &mut Asm| {
+        a.mov(R1, R6);
+        a.mov_imm(R2, -GROWTH);
+        a.mov_imm(R3, ADJ_ROOM_NET);
+        a.mov_imm(R4, ADJ_ROOM_NO_CSUM_RESET);
+        a.call(SKB_ADJUST_ROOM);
+        a.jump_if_imm(Cond::Ne, R0, 0, failed);
+    };
+
+    // A segment verified, by the card or by GRO, makes a datagram the kernel takes as
+    // verified too, as do the containers it hands it to: `PREFIX` stays as it is, as
+    // the datagram's checksum. Only IPv6 reads it, to refuse zero, which only a card
+    // stores there, as often as in WireGuard's datagrams. Another host, were the
+    // datagram forwarded there, would drop it.
+    let (summed, converted) = (a.label(), a.label());
+    a.mov(R1, R6);
+    a.mov_imm(R2, CSUM_LEVEL_QUERY);
+    a.call(CSUM_LEVEL);
+    a.jump_if_imm(Cond::Sle, R0, -1, summed);
+    shrink(a);
+    g.packet(l4 + 6, g.drop);
+    let a = &mut g.asm;
+    a.load(Size::U32, R1, FP, HDR);
+    a.store(Size::U32, R2, l4, R1);
+    a.load(Size::U16, R1, FP, HDR + 4);
+    a.store(Size::U16, R2, l4 + 4, R1);
+    a.jump(converted);
+
+    // Otherwise the datagram's checksum follows from the segment's: the payload's sum
+    // is -(pseudo-header + TCP header + `PREFIX`), `PREFIX` read through the helper, as
+    // drivers may leave it out of the packet's head.
+    a.bind(summed);
+    a.mov(R1, R6);
+    a.mov_imm(R2, (l4 + 20).into());
+    a.mov(R3, FP);
+    a.add_imm(R3, (HDR + 6).into());
+    a.mov_imm(R4, PREFIX as i32);
+    a.call(SKB_LOAD_BYTES);
+    a.jump_if_imm(Cond::Ne, R0, 0, failed);
+    g.packet(l4 + 20, g.drop);
+    let a = &mut g.asm;
     a.mov_imm(R8, 0);
     g.sum_addresses(family, R8);
     let a = &mut g.asm;
     a.mov(R4, R8);
     a.add_imm(R4, wire16([0, 6]));
     a.mov(R1, R9);
-    a.add_imm(R1, 20);
+    a.add_imm(R1, 20 + PREFIX as i32);
     a.be(R1, 16);
     a.add(R4, R1);
     g.sum_words(R4, l4, 5);
+    let a = &mut g.asm;
+    a.load(Size::U16, R1, FP, HDR + 6);
+    a.add(R4, R1);
     g.fold(R4, R5);
     let a = &mut g.asm;
     a.xor_imm(R4, 0xffff);
     a.add(R8, R4);
     a.add_imm(R8, wire16([0, 17]));
-    a.mov(R1, R9);
-    a.add_imm(R1, 8);
-    a.be(R1, 16);
-    a.store(Size::U16, FP, HDR + 4, R1);
+    a.load(Size::U16, R1, FP, HDR + 4);
     a.add(R8, R1);
     a.add(R8, R1);
-    a.load(Size::U16, R1, R2, l4);
-    a.store(Size::U16, FP, HDR, R1);
+    a.load(Size::U16, R1, FP, HDR);
     a.add(R8, R1);
-    a.load(Size::U16, R1, FP, KEY);
-    a.store(Size::U16, FP, HDR + 2, R1);
+    a.load(Size::U16, R1, FP, HDR + 2);
     a.add(R8, R1);
     g.fold(R8, R5);
     let a = &mut g.asm;
@@ -1026,16 +1094,7 @@ fn ingress_family(g: &mut Gen, family: Family, mtu: u32) {
     a.mov_imm(R8, 0xffff);
     a.bind(nonzero);
     a.store(Size::U16, FP, HDR + 6, R8);
-
-    // Without the first 12 bytes of the TCP header, its last 8 are where the UDP
-    // header goes. Kept as verified, the checksum state now stands for the datagram,
-    // whose checksum follows from the segment's.
-    a.mov(R1, R6);
-    a.mov_imm(R2, -GROWTH);
-    a.mov_imm(R3, ADJ_ROOM_NET);
-    a.mov_imm(R4, ADJ_ROOM_NO_CSUM_RESET);
-    a.call(SKB_ADJUST_ROOM);
-    a.jump_if_imm(Cond::Ne, R0, 0, failed);
+    shrink(a);
     // Written through the helper, which keeps a CHECKSUM_COMPLETE sum right.
     a.mov(R1, R6);
     a.mov_imm(R2, l4.into());
@@ -1047,6 +1106,7 @@ fn ingress_family(g: &mut Gen, family: Family, mtu: u32) {
     a.jump_if_imm(Cond::Ne, R0, 0, failed);
     g.packet(l4 + 8, g.drop);
     let a = &mut g.asm;
+    a.bind(converted);
     a.load(Size::U32, R9, FP, PLEN);
     if family == Family::V4 {
         // An IPv4 header sums to zero before and after: no sum to keep right.

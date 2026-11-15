@@ -1,12 +1,13 @@
 # Boots a client behind a NAT router and a server, and runs WireGuard between them over
 # rustytun, the client on the interface of its main table's default route, not on that
-# of another table's. The router tracks TCP windows, drops what it finds invalid and never picks
-# up connections midway, as the strictest home routers do. Checks that the first
-# handshake gets through at once, that Linux's TCP takes the server's SYN-ACKs, that
-# bulk traffic both ways never looks invalid, and that the client connects again after
-# the server restarts and after the router loses its state; and that a router picking
-# connections up midway, as Linux does by default, loses nothing when it loses its
-# state.
+# of another table's. The router tracks TCP windows, drops what it finds invalid and
+# never picks up connections midway, as the strictest home routers do, and drops
+# segments with an urgent pointer but no URG flag, as some hosts' DDoS filters do.
+# Checks that the first handshake gets through at once, that Linux's TCP takes the
+# server's SYN-ACKs, that bulk traffic both ways never looks invalid, and that the
+# client connects again after the server restarts and after the router loses its state;
+# and that a router picking connections up midway, as Linux does by default, loses
+# nothing when it loses its state.
 #
 # The test driver numbers nodes alphabetically and gives node N the address
 # 192.168.V.N on each of its VLANs V.
@@ -61,6 +62,7 @@ pkgs.testers.runNixOSTest {
             chain forward {
               type filter hook forward priority filter;
               ct state invalid counter drop
+              tcp flags & urg == 0 @th,144,16 != 0 counter drop
             }
             chain postrouting {
               type nat hook postrouting priority srcnat;
@@ -161,7 +163,8 @@ pkgs.testers.runNixOSTest {
         client.succeed("iperf3 -c 10.0.0.2 -t 5")
         client.succeed("iperf3 -c 10.0.0.2 -t 5 -R")
         client.succeed("iperf3 -c 10.0.0.2 -t 5 -u -b 100m -R")
-        router.succeed("nft list chain inet router forward | grep -q 'counter packets 0 bytes 0'")
+        rules = router.succeed("nft list chain inet router forward")
+        assert rules.count("counter packets 0 bytes 0") == 2, rules
 
     with subtest("a restarted server is connected to again"):
         server.systemctl("restart rustytun")

@@ -99,7 +99,9 @@ struct Flow {
     up: u64,
     down: u64,
     /// The latest datagrams sent while the connection opened, to send once the server
-    /// knows of it, from sequence number `replay`.
+    /// knows of it, from sequence number `replay`; each after the bytes a segment
+    /// carries ahead of its datagram, see [`prog::PREFIX`], not zero, which the
+    /// datagram's checksum over IPv6 cannot be.
     pending: VecDeque<Vec<u8>>,
     replay: u32,
 }
@@ -261,7 +263,8 @@ impl<K: Kernel> Tunnel<K> {
             if flow.pending.len() == MAX_PUNTS as usize {
                 flow.pending.pop_front();
             }
-            flow.pending.push_back(payload.to_vec());
+            flow.pending
+                .push_back([&[0xff; prog::PREFIX][..], payload].concat());
         }
     }
 

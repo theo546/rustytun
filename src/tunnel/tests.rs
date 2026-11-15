@@ -687,14 +687,16 @@ fn datagrams_sent_while_connecting_follow_once_connected() {
     }
     let isn = pair.client.kernel().sent[0].seq;
     pair.exchange();
-    // The last 8, numbered from the first sequence number on; egress goes on after.
+    // The last 8, each after 2 bytes, numbered from the first sequence number on;
+    // egress goes on after.
     let data = std::mem::take(&mut pair.client.kernel().data);
     assert_eq!(data.len(), MAX_PUNTS as usize);
     for (n, (seq, payload)) in data.iter().enumerate() {
-        assert_eq!(*seq, isn.wrapping_add(1 + 50 * n as u32));
-        assert_eq!(payload, &[n as u8 + 2; 50]);
+        assert_eq!(*seq, isn.wrapping_add(1 + 52 * n as u32));
+        assert_eq!(payload[..2], [0xff, 0xff]);
+        assert_eq!(payload[2..], [n as u8 + 2; 50]);
     }
-    assert_eq!(pair.client_conn().snd_nxt, isn.wrapping_add(1 + 400));
+    assert_eq!(pair.client_conn().snd_nxt, isn.wrapping_add(1 + 416));
     // Only once.
     pair.after(5);
     pair.exchange();
@@ -724,7 +726,7 @@ fn kept_datagrams_go_without_word_from_the_server() {
     pair.after(1);
     assert_eq!(
         pair.client.kernel().data,
-        [(syn.seq.wrapping_add(1), b"initiation".to_vec())]
+        [(syn.seq.wrapping_add(1), b"\xff\xffinitiation".to_vec())]
     );
 }
 
