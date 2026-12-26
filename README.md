@@ -8,9 +8,16 @@ WireGuard over rustytun runs as fast as WireGuard alone; it loses up to 10 % onl
 the CPU sending its packets is full.
 
 ```
-WireGuard ── UDP ──► [egress: UDP → TCP] ══ fake TCP ══ NAT ══► [ingress: TCP → UDP] ── UDP ──► WireGuard
-   client                                                                                server
+        client                                      server
+┌─────────────────────┐                     ┌─────────────────────┐
+│      WireGuard      │                     │      WireGuard      │
+│          │ UDP      │                     │          ▲ UDP      │
+│          ▼          │      fake TCP       │          │          │
+│ egress:  UDP → TCP  │ ═══════ NAT ══════► │ ingress: TCP → UDP  │
+└─────────────────────┘                     └─────────────────────┘
 ```
+
+Answers come back the same way: each host runs both programs.
 
 - IPv4 and IPv6, any number of servers and clients; one daemon per host serves both
   roles.
