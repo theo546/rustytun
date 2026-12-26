@@ -169,7 +169,7 @@ grew say why.
 
 ```nix
 {
-  inputs.rustytun.url = "git+https://gitea.theo546.cloud/docker/rustytun.git";
+  inputs.rustytun.url = "github:theo546/rustytun";
   inputs.rustytun.inputs.nixpkgs.follows = "nixpkgs";
 
   outputs = { nixpkgs, rustytun, ... }: {
