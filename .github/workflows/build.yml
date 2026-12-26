@@ -1,0 +1,167 @@
+# GitHub's: Gitea runs those of .gitea/workflows only. Checks each push and pull
+# request; then main's image is `latest`, and a tag such as v0.1.0 makes the image
+# 0.1.0 and a release with the static binaries. Each CPU's part runs on that CPU.
+name: Build
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - v*
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  check:
+    name: Check (${{ matrix.runner }})
+    strategy:
+      matrix:
+        runner:
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the tag with Cargo.toml's version
+        if: github.ref_type == 'tag'
+        run: |
+          if ! grep -qxF "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml; then
+            echo "::error::$GITHUB_REF_NAME is not the version of Cargo.toml"
+            exit 1
+          fi
+
+      - name: Format, lint and test
+        run: docker build --target check --tag rustytun-check .
+
+      # The tests that load the programs say so and pass where they cannot, as in the
+      # build above: here they must run, as root, then with what the service has, for
+      # which the verifier is stricter.
+      - name: Test the programs in the kernel
+        run: |
+          check() {
+            docker run --rm --volume rustytun-target:/src/target "$@" rustytun-check \
+              cargo test --locked -- --nocapture 2>&1 | tee test.log
+            if grep -q 'not allowed to load programs' test.log; then
+              echo "::error::the programs were not tested with $*"
+              exit 1
+            fi
+          }
+          check --privileged
+          check --cap-drop ALL --cap-add BPF --cap-add NET_ADMIN
+
+  build:
+    name: Build (${{ matrix.runner }})
+    needs: check
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      matrix:
+        runner:
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Login to ghcr.io
+        env:
+          TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+
+      # Pushed without a tag, by its digest: the next job tags both CPUs' as one.
+      - name: Build the binary, and push its image
+        run: |
+          docker buildx create --use
+          docker buildx build --provenance=false \
+            --build-arg "GIT_COMMIT=$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --output type=local,dest=out \
+            --output "type=image,name=$IMAGE,push-by-digest=true,push=true" \
+            --metadata-file metadata.json .
+          mkdir dist
+          mv out/rustytun "dist/rustytun-$(uname -m)-linux"
+          jq -er '."containerimage.digest"' metadata.json > "dist/digest-$(uname -m)"
+
+      - name: Keep them for the next jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.runner }}
+          path: dist
+          if-no-files-found: error
+          retention-days: 1
+
+  image:
+    name: Tag the image
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    steps:
+      - name: Get the digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Login to ghcr.io
+        env:
+          TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+
+      - name: Tag both CPUs' images as one
+        run: |
+          tag=latest
+          if [[ $GITHUB_REF_TYPE == tag ]]; then tag=${GITHUB_REF_NAME#v}; fi
+          mapfile -t images < <(sed "s|^|$IMAGE@|" dist/digest-*)
+          docker buildx imagetools create --tag "$IMAGE:$tag" "${images[@]}"
+
+  release:
+    name: Release
+    needs: image
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Get the binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum rustytun-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes rustytun-* SHA256SUMS
