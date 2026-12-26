@@ -14,8 +14,12 @@ jobs:
       - name: Checkout
         uses: https://${{ vars.REGISTRY_URL }}/external/checkout@${{ vars.CHECKOUT_MODULE_VERSION }}
 
+      # The runner's Docker is in gVisor, whose network stack does not tell a path's MTU:
+      # that test only runs on GitHub, as do those that load the programs.
       - name: Format, lint and test
-        run: docker build --network host --target check .
+        run: |
+          docker build --network host --target check \
+            --build-arg TEST_ARGS=--skip=loopback_is_reached_from_loopback .
 
   Build-and-push-Docker-image:
     needs: Verify
