@@ -172,6 +172,9 @@ grew say why.
 
 ## Running
 
+Run the same version at both ends: the format of the segments can change from one to
+the next.
+
 ### NixOS
 
 ```nix
@@ -205,10 +208,17 @@ there. `openFirewall` opens the UDP ports of `listen`.
 ### Docker
 
 ```sh
-docker build -t rustytun .
-docker run -d --name rustytun --network host \
-  --cap-add BPF --cap-add NET_ADMIN --cap-add NET_RAW rustytun --listen 1337:51820
+docker run -d --name rustytun --network host --restart unless-stopped \
+  --cap-add BPF --cap-add NET_ADMIN --cap-add NET_RAW \
+  ghcr.io/theo546/rustytun --listen 1337:51820
 ```
+
+- The image is for x86_64 and arm64. `latest` follows the main branch, and each release
+  has its own, such as `ghcr.io/theo546/rustytun:0.1.0`. `docker build -t rustytun .`
+  builds it.
+- It holds only the static binary. Each
+  [release](https://github.com/theo546/rustytun/releases) has it too, for both CPUs, to
+  run without Docker: as root, or with the capabilities above.
 
 ## Performance
 
